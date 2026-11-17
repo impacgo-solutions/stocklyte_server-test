@@ -100,6 +100,8 @@ router.get('/companies/:schemaName/admins', async (req, res) => {
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
+  const { rows: known } = await pool.query('select 1 from public.companies where schema_name = $1', [schemaName]);
+  if (known.length === 0) return fail(res, 'Unknown company', 404);
   const admins = await withTenant(schemaName, async (client) => {
     const { rows } = await client.query('select * from admin_users order by created_at');
     return rows;

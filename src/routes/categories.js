@@ -49,12 +49,17 @@ router.post('/', requireRole('admin', 'manager'), async (req, res) => {
     });
     return ok(res, category, 201);
   } catch (err) {
+    // categories_name_lower_key (migrations/027) closes the race between the
+    // duplicate check above and the insert.
+    if (err.code === '23505') return fail(res, 'A category with this name already exists', 409);
     return fail(res, err.message, err.status || 400);
   }
 });
 
 router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
   const { name, icon, color, description, is_active } = req.body;
+  // undefined = keep; null / '' = clear (description/icon are optional).
+  const optionalText = (v) => (v === undefined ? [false, null] : [true, v === null || String(v).trim() === '' ? null : String(v).trim()]);
   try {
     const category = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
       if (name) {
@@ -72,19 +77,21 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
       const { rows } = await client.query(
         `update categories set
            name = coalesce($2, name),
-           icon = coalesce($3, icon),
+           icon = case when $8 then $3 else icon end,
            color = coalesce($4, color),
-           description = coalesce($5, description),
+           description = case when $9 then $5 else description end,
            is_active = case when $6 then $7 else is_active end
          where id = $1 returning *`,
         [
           req.params.id,
           name ?? null,
-          icon ?? null,
+          optionalText(icon)[1],
           color ?? null,
-          description ?? null,
+          optionalText(description)[1],
           isActiveProvided,
           isActiveProvided ? (is_active === true || is_active === 'true') : null,
+          optionalText(icon)[0],
+          optionalText(description)[0],
         ]
       );
       return rows[0] || null;
@@ -92,6 +99,7 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
     if (!category) return fail(res, 'Category not found', 404);
     return ok(res, category);
   } catch (err) {
+    if (err.code === '23505') return fail(res, 'A category with this name already exists', 409);
     return fail(res, err.message, err.status || 400);
   }
 });
@@ -99,7 +107,8 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
 router.delete('/:id', requireRole('admin'), async (req, res) => {
   try {
     await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
-      await client.query('delete from categories where id = $1', [req.params.id]);
+      const { rowCount } = await client.query('delete from categories where id = $1', [req.params.id]);
+      if (!rowCount) throw Object.assign(new Error('Category not found'), { status: 404 });
     });
     return ok(res, { deleted: true });
   } catch (err) {
@@ -107,7 +116,7 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
     if (err.code === '23503') {
       return fail(res, 'Cannot delete category because products are assigned to it. Re-assign or archive those products first.', 409);
     }
-    return fail(res, err.message);
+    return fail(res, err.message, err.status || 400);
   }
 });
 

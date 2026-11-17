@@ -4,14 +4,18 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { fail, paginate } = require('../utils/response');
+const { fail, paginate, pageParams } = require('../utils/response');
+const { resolveDateBounds } = require('../utils/dateRange');
 
 router.use(authenticate, checkSubscription, requireRole('admin'));
 
-// GET /audit — paginated, admin only
+// GET /audit?action=&table_name=&from_date=YYYY-MM-DD&to_date=YYYY-MM-DD&tz=330
+// Paginated, admin only. from_date/to_date are calendar days in the caller's
+// timezone (tz = minutes east of UTC) and the whole to_date day is included —
+// it used to be compared as a bare timestamp (midnight UTC), excluding the end day.
 router.get('/', async (req, res) => {
-  const { page = 1, limit = 20, action, table_name, from_date, to_date } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { action, table_name, from_date, to_date, tz } = req.query;
+  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
 
   try {
     const { count, enrichedRows } = await withTenant(req.user.tenant_schema, async (client) => {
@@ -19,16 +23,17 @@ router.get('/', async (req, res) => {
       const params = [];
       if (action) { params.push(action); conditions.push(`action = $${params.length}`); }
       if (table_name) { params.push(table_name); conditions.push(`table_name = $${params.length}`); }
-      if (from_date) { params.push(from_date); conditions.push(`created_at >= $${params.length}`); }
-      if (to_date) { params.push(to_date); conditions.push(`created_at <= $${params.length}`); }
+      const { fromIso, toExclusiveIso } = resolveDateBounds({ from_date, to_date, tz });
+      if (fromIso) { params.push(fromIso); conditions.push(`a.created_at >= $${params.length}`); }
+      if (toExclusiveIso) { params.push(toExclusiveIso); conditions.push(`a.created_at < $${params.length}`); }
       const where = conditions.length ? `where ${conditions.join(' and ')}` : '';
 
-      const { rows: countRows } = await client.query(`select count(*)::int as count from audit_log ${where}`, params);
+      const { rows: countRows } = await client.query(`select count(*)::int as count from audit_log a ${where}`, params);
       const count = countRows[0].count;
 
-      const limitParams = [...params, Number(limit), offset];
+      const limitParams = [...params, limitN, offset];
       const { rows } = await client.query(
-        `select a.*, jsonb_build_object('id', u.id, 'full_name', u.full_name, 'avatar_url', u.avatar_url, 'role', u.role) as performed_by_profile
+        `select a.*, case when u.id is null then null else jsonb_build_object('id', u.id, 'full_name', u.full_name, 'avatar_url', u.avatar_url, 'role', u.role) end as performed_by_profile
          from audit_log a
          left join admin_users u on u.id = a.performed_by
          ${where}
@@ -66,9 +71,9 @@ router.get('/', async (req, res) => {
       return { rows, count, enrichedRows };
     });
 
-    return paginate(res, enrichedRows, count, page, limit);
+    return paginate(res, enrichedRows, count, pageN, limitN);
   } catch (err) {
-    return fail(res, err.message);
+    return fail(res, err.message, err.status || 400);
   }
 });
 

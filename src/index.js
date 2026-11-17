@@ -13,6 +13,7 @@ for (const key of REQUIRED_ENV) {
   }
 }
 const express = require('express');
+require('./utils/asyncErrors');
 const helmet = require('helmet');
 const cors = require('cors');
 const compression = require('compression');
@@ -92,7 +93,8 @@ app.use(`${V1}/notifications`, require('./routes/notifications'));
 app.use((_req, res) => res.status(404).json({ success: false, error: 'Route not found' }));
 
 // ── Global Error Handler ───────────────────────────────────
-app.use((err, _req, res, _next) => {
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
   logger.error(err);
   res.status(err.status || 500).json({
     success: false,

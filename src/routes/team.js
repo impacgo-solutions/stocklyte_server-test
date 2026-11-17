@@ -124,7 +124,7 @@ router.post('/', async (req, res) => {
 
     return ok(res, stripSensitive(employee), 201);
   } catch (err) {
-    return fail(res, err.message);
+    return fail(res, err);
   }
 });
 
@@ -182,7 +182,7 @@ router.put('/:id', async (req, res) => {
     });
     return ok(res, stripSensitive(updated));
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 

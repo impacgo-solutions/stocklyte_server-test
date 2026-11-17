@@ -19,7 +19,9 @@ function idempotency(req, res, next) {
   if (!key) return next();
 
   const userId = req.user?.id || 'anon';
-  const cacheKey = `${userId}:${key}`;
+  // Include method + path so the same client key can't replay one endpoint's
+  // response on a different endpoint (e.g. damage Report vs Restore).
+  const cacheKey = `${userId}:${req.method}:${req.baseUrl}${req.path}:${key}`;
 
   // Return cached response if this key was already processed
   const cached = CACHE.get(cacheKey);
@@ -30,7 +32,9 @@ function idempotency(req, res, next) {
   // Intercept the response so we can cache it
   const originalJson = res.json.bind(res);
   res.json = (body) => {
-    if (res.statusCode < 500) {
+    // Only cache SUCCESSFUL results. A 4xx (validation/insufficient-stock) must
+    // NOT be replayed — the user fixes the input and retries with the same key.
+    if (res.statusCode >= 200 && res.statusCode < 300) {
       CACHE.set(cacheKey, { status: res.statusCode, body, ts: Date.now() });
     }
     return originalJson(body);

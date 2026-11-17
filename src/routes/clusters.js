@@ -59,6 +59,15 @@ router.post('/', requireRole('admin', 'manager'), async (req, res) => {
   }
 });
 
+// Optional field on PUT: undefined = leave unchanged; null / '' (after trim)
+// = clear to NULL; anything else = set. Returns [provided, value].
+function optionalText(v) {
+  if (v === undefined) return [false, null];
+  if (v === null) return [true, null];
+  const t = String(v).trim();
+  return [true, t === '' ? null : t];
+}
+
 router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
   const { name, description, is_active } = req.body;
   try {
@@ -66,10 +75,10 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
       const { rows } = await client.query(
         `update clusters set
            name = coalesce($2, name),
-           description = coalesce($3, description),
+           description = case when $5 then $3 else description end,
            is_active = coalesce($4, is_active)
          where id = $1 returning *`,
-        [req.params.id, name ?? null, description ?? null, is_active === undefined ? null : (is_active === true || is_active === 'true')]
+        [req.params.id, name ?? null, optionalText(description)[1], is_active === undefined ? null : (is_active === true || is_active === 'true'), optionalText(description)[0]]
       );
       return rows[0] || null;
     });
@@ -83,14 +92,19 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
 router.delete('/:id', requireRole('admin'), async (req, res) => {
   try {
     await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
-      await client.query('delete from clusters where id = $1', [req.params.id]);
+      const { rows: assigned } = await client.query('select count(*)::int as n from locations where cluster_id = $1', [req.params.id]);
+      if (assigned[0].n > 0) {
+        throw Object.assign(new Error(`Cluster has ${assigned[0].n} warehouse${assigned[0].n === 1 ? '' : 's'} assigned; reassign them first`), { status: 409 });
+      }
+      const { rowCount } = await client.query('delete from clusters where id = $1', [req.params.id]);
+      if (!rowCount) throw Object.assign(new Error('Cluster not found'), { status: 404 });
     });
     return ok(res, { deleted: true });
   } catch (err) {
     if (err.code === '23503') {
       return fail(res, 'Cannot delete cluster because locations are still assigned to it. Re-assign those locations first.', 409);
     }
-    return fail(res, err.message);
+    return fail(res, err.message, err.status || 400);
   }
 });
 

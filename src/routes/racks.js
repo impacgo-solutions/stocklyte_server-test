@@ -101,6 +101,11 @@ router.post('/', requireRole('admin', 'manager'), async (req, res) => {
   try {
     assertLocationAccess(req, location_id);
     const rack = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
+      // Validate the referenced warehouse up front: a clean 400 instead of a
+      // raw "violates foreign key constraint" / uuid-syntax error.
+      const exists = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(location_id))
+        && (await client.query('select 1 from locations where id = $1', [location_id])).rowCount > 0;
+      if (!exists) throw Object.assign(new Error('Location not found'), { status: 400 });
       const { rows } = await client.query(
         'insert into racks (location_id, code, name, capacity) values ($1, $2, $3, $4) returning *',
         [location_id, code, name || null, capacity != null ? parseFloat(capacity) : null]
@@ -113,6 +118,15 @@ router.post('/', requireRole('admin', 'manager'), async (req, res) => {
     return fail(res, err.message, err.status || 400);
   }
 });
+
+// Optional field on PUT: undefined = leave unchanged; null / '' (after trim)
+// = clear to NULL; anything else = set. Returns [provided, value].
+function optionalText(v) {
+  if (v === undefined) return [false, null];
+  if (v === null) return [true, null];
+  const t = String(v).trim();
+  return [true, t === '' ? null : t];
+}
 
 router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
   const { code, name, is_active, capacity } = req.body;
@@ -134,17 +148,18 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
       const { rows } = await client.query(
         `update racks set
            code = coalesce($2, code),
-           name = coalesce($3, name),
+           name = case when $7 then $3 else name end,
            is_active = coalesce($4, is_active),
            capacity = case when $5 then $6 else capacity end
          where id = $1 returning *`,
         [
           req.params.id,
           code ?? null,
-          name ?? null,
+          optionalText(name)[1],
           is_active === undefined ? null : (is_active === true || is_active === 'true'),
           capacityProvided,
           capacityValue,
+          optionalText(name)[0],
         ]
       );
       return rows[0] || null;
@@ -164,12 +179,18 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
     await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
       const { rows } = await client.query('select coalesce(sum(quantity), 0) as total from rack_stock where rack_id = $1', [req.params.id]);
       if (parseFloat(rows[0].total) > 0) {
-        throw Object.assign(new Error('This rack still has products assigned to it — unassign them before deleting'), { status: 400 });
+        throw Object.assign(new Error('This rack still has products assigned to it — unassign them before deleting'), { status: 409 });
       }
-      await client.query('delete from racks where id = $1', [req.params.id]);
+      const { rowCount } = await client.query('delete from racks where id = $1', [req.params.id]);
+      if (!rowCount) throw Object.assign(new Error('Rack not found'), { status: 404 });
     });
     return ok(res, { deleted: true });
   } catch (err) {
+    // 23503: a bin under this rack still holds units (guard_stock_row_delete
+    // trigger, migrations/027) — the cascade is blocked rather than losing it.
+    if (err.code === '23503') {
+      return fail(res, 'This rack (or one of its bins) still has products assigned — unassign them before deleting', 409);
+    }
     return fail(res, err.message, err.status || 400);
   }
 });
@@ -261,11 +282,22 @@ router.put('/:id/stock', requireMinRole('staff'), async (req, res) => {
         throw Object.assign(new Error('This rack is inactive'), { status: 400 });
       }
 
+      // Race fix: lock the product's location stock row (serialises
+      // allocations of this product across all racks at the location) and
+      // then the rack row itself (serialises the capacity check across all
+      // products in this rack) before reading any totals. Lock order —
+      // stock row, then rack — matches the stock SQL functions.
       const { rows: stockRows } = await client.query(
-        'select quantity from stock where product_id = $1 and location_id = $2',
+        'select quantity from stock where product_id = $1 and location_id = $2 for update',
         [product_id, rack.location_id]
       );
       const locationQty = parseFloat(stockRows[0]?.quantity || 0);
+
+      const { rows: lockedRack } = await client.query('select capacity, is_active from racks where id = $1 for update', [req.params.id]);
+      if (!lockedRack[0] || !lockedRack[0].is_active) {
+        throw Object.assign(new Error('This rack is inactive'), { status: 400 });
+      }
+      rack.capacity = lockedRack[0].capacity;
 
       const { rows: otherRackRows } = await client.query(
         `select coalesce(sum(rs.quantity), 0) as total

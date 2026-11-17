@@ -4,7 +4,9 @@ const jwt = require('jsonwebtoken');
 const ACCESS_SECRET = process.env.JWT_SECRET;
 const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET;
 const ACCESS_TTL = '12h';
-const REFRESH_TTL = '30d';
+// Long-lived + rotated on every /auth/refresh (see routes/auth.js), so an
+// actively-used app keeps the user signed in until they explicitly log out.
+const REFRESH_TTL = '90d';
 
 // payload: { sub, role, tenant_schema?, email?, location_id? }
 function signAccessToken(payload) {

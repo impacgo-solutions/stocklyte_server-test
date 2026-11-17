@@ -7,6 +7,8 @@ const checkSubscription = require('../middleware/checkSubscription');
 const { ok, fail } = require('../utils/response');
 const { buildTransactionFilters } = require('./transactions');
 const { scopeLocationId } = require('../utils/reportScope');
+const { stockLevel, AVAILABLE_SQL, THRESHOLD_SQL } = require('../utils/stockLevel');
+const { resolveDateBounds } = require('../utils/dateRange');
 
 router.use(authenticate, checkSubscription);
 
@@ -42,12 +44,13 @@ router.get('/summary', async (req, res) => {
         scopeLoc
           ? client.query(`select count(distinct p.id)::int as count from products p join stock s on s.product_id = p.id where p.is_active = true and s.location_id = $1`, [scopeLoc])
           : client.query(`select count(*)::int as count from products where is_active = true`),
+        // Archived products are excluded everywhere here, matching total_products.
         scopeLoc
-          ? client.query(`select quantity from stock where location_id = $1`, [scopeLoc])
-          : client.query(`select quantity from stock`),
+          ? client.query(`select s.quantity from stock s join products p on p.id = s.product_id where p.is_active = true and s.location_id = $1`, [scopeLoc])
+          : client.query(`select s.quantity from stock s join products p on p.id = s.product_id where p.is_active = true`),
         scopeLoc
-          ? client.query(`select s.quantity, p.low_stock_threshold from stock s join products p on p.id = s.product_id where s.location_id = $1`, [scopeLoc])
-          : client.query(`select s.quantity, p.low_stock_threshold from stock s join products p on p.id = s.product_id`),
+          ? client.query(`select s.quantity, s.reserved_quantity, p.low_stock_threshold from stock s join products p on p.id = s.product_id where p.is_active = true and s.location_id = $1`, [scopeLoc])
+          : client.query(`select s.quantity, s.reserved_quantity, p.low_stock_threshold from stock s join products p on p.id = s.product_id where p.is_active = true`),
         scopeLoc
           ? client.query(`select count(*)::int as count from locations where is_active = true and id = $1`, [scopeLoc])
           : client.query(`select count(*)::int as count from locations where is_active = true`),
@@ -67,7 +70,9 @@ router.get('/summary', async (req, res) => {
       ]);
 
       const totalStock = stockRows.reduce((s, r) => s + parseFloat(r.quantity || 0), 0);
-      const lowStockCount = lowRows.filter((r) => parseFloat(r.quantity || 0) <= (r.low_stock_threshold || 10)).length;
+      // (product, warehouse) rows that are low or out — same per-warehouse
+      // AVAILABLE rule as the low-stock alerts (utils/stockLevel.js).
+      const lowStockCount = lowRows.filter((r) => stockLevel(r, r.low_stock_threshold).stock_level !== 'in_stock').length;
       const stockInMonth = monthlyMovements.filter((t) => t.transaction_type === 'in').reduce((s, t) => s + parseFloat(t.quantity || 0), 0);
       const stockOutMonth = monthlyMovements.filter((t) => t.transaction_type === 'out').reduce((s, t) => s + parseFloat(t.quantity || 0), 0);
 
@@ -95,23 +100,37 @@ router.get('/stock-movement', async (req, res) => {
     const grouped = await withTenant(req.user.tenant_schema, async (client) => {
       const conditions = [];
       const params = [];
-      if (from_date) { params.push(from_date); conditions.push(`created_at >= $${params.length}`); }
-      // to_date is a bare YYYY-MM-DD from the client; casting it straight to timestamptz means
-      // midnight UTC, which excludes every transaction from that day itself. Use an exclusive
-      // upper bound on the *next* day instead so "today" is fully included.
-      if (to_date) { params.push(to_date); conditions.push(`created_at < $${params.length}::date + interval '1 day'`); }
+      // from_date/to_date are calendar days in the user's timezone (tz); the whole
+      // to_date day is included. Same bounds the buckets below are keyed by.
+      const { fromIso, toExclusiveIso } = resolveDateBounds({ from_date, to_date, tz });
+      if (fromIso) { params.push(fromIso); conditions.push(`created_at >= $${params.length}`); }
+      if (toExclusiveIso) { params.push(toExclusiveIso); conditions.push(`created_at < $${params.length}`); }
       if (scopeLoc) { params.push(scopeLoc); conditions.push(`(from_location_id = $${params.length} or to_location_id = $${params.length})`); }
       const where = conditions.length ? `where ${conditions.join(' and ')}` : '';
       const { rows: data } = await client.query(
-        `select created_at, transaction_type, quantity from stock_transactions ${where} order by created_at`,
+        `select created_at, transaction_type, quantity, from_location_id from stock_transactions ${where} order by created_at`,
         params
       );
 
+      // Every transaction type gets a zero-initialised bucket — damage /
+      // damage_restore / damage_writeoff previously hit `undefined += n` => NaN
+      // (serialised as null). Unknown future types also fall back to 0.
       const grouped = {};
       data.forEach((tx) => {
+        // Transfer counting rule (shared with /reports/inventory-movement/summary
+        // and /transactions/summary): a direct /stock/transfer is stored as two
+        // legs (source row with only from_location_id, destination row with
+        // only to_location_id) while an approved workflow transfer is one row
+        // with both. Organisation-wide, a transfer counts ONCE — its source
+        // side (from_location_id set). When scoped to one warehouse, only the
+        // legs touching that warehouse are selected, so each counts.
+        if (!scopeLoc && tx.transaction_type === 'transfer' && !tx.from_location_id) return;
         const day = toLocalDate(tx.created_at, tz);
-        if (!grouped[day]) grouped[day] = { date: day, in: 0, out: 0, transfer: 0, adjustment: 0 };
-        grouped[day][tx.transaction_type] += parseFloat(tx.quantity || 0);
+        if (!grouped[day]) {
+          grouped[day] = { date: day, in: 0, out: 0, transfer: 0, adjustment: 0, damage: 0, damage_restore: 0, damage_writeoff: 0 };
+        }
+        const type = tx.transaction_type;
+        grouped[day][type] = (grouped[day][type] || 0) + parseFloat(tx.quantity || 0);
       });
       return Object.values(grouped);
     });
@@ -186,28 +205,61 @@ router.get('/expiry-alerts', async (req, res) => {
   try {
     const scopeLoc = scopeLocationId(req);
     const result = await withTenant(req.user.tenant_schema, async (client) => {
-      // expiry_date lives on stock_transactions (multi-lot fields), not stock
+      // expiry_date lives on stock_transactions (multi-lot fields), not stock.
+      // There's no per-lot depletion ledger, so a lot's REMAINING quantity is
+      // estimated FIFO per (product, warehouse): the warehouse's current on-hand
+      // stock.quantity is attributed to its newest receipts first (stock-in AND
+      // inbound transfers), so older lots are treated as consumed first. A lot
+      // whose estimated remainder is 0 has been used up and is not alerted on.
       const params = [targetStr];
       let locWhere = '';
       if (scopeLoc) { params.push(scopeLoc); locWhere = `and t.to_location_id = $${params.length}`; }
       const { rows: data } = await client.query(
-        `select t.*,
+        `with receipts as (
+           select t.id, t.product_id, t.to_location_id as loc, t.quantity, t.created_at
+           from stock_transactions t
+           where t.transaction_type in ('in', 'transfer') and t.to_location_id is not null and t.quantity > 0 ${locWhere}
+         ),
+         ranked as (
+           select r.id, r.product_id, r.loc, r.quantity,
+                  coalesce(sum(r.quantity) over (
+                    partition by r.product_id, r.loc
+                    order by r.created_at desc, r.id desc
+                    rows between unbounded preceding and 1 preceding
+                  ), 0) as newer_qty
+           from receipts r
+         ),
+         alloc as (
+           select rk.id,
+                  greatest(0, least(rk.quantity, coalesce(s.quantity, 0) - rk.newer_qty)) as remaining_quantity
+           from ranked rk
+           left join stock s on s.product_id = rk.product_id and s.location_id = rk.loc
+         )
+         select t.*,
+                a.remaining_quantity,
                 jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'image_url', p.image_url) as products,
                 case when l.id is null then null else jsonb_build_object('id', l.id, 'name', l.name) end as to_location
          from stock_transactions t
+         join alloc a on a.id = t.id
          join products p on p.id = t.product_id
          left join locations l on l.id = t.to_location_id
-         where t.transaction_type = 'in' and t.expiry_date is not null and t.expiry_date <= $1 and t.quantity > 0 ${locWhere}`,
+         where t.transaction_type = 'in' and t.expiry_date is not null and t.expiry_date <= $1
+           and a.remaining_quantity > 0`,
         params
       );
 
       const mapped = data.map((s) => {
         const diffMs = new Date(s.expiry_date) - new Date(todayStr);
         const days_until_expiry = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+        const remaining = parseFloat(s.remaining_quantity || 0);
         return {
           ...s,
           locations: s.to_location, // Flutter model expects 'locations' key
-          quantity: parseFloat(s.quantity || 0),
+          // `quantity` is what the client displays — the estimated quantity of
+          // this lot still on hand, not what was originally received.
+          quantity: remaining,
+          remaining_quantity: remaining,
+          original_quantity: parseFloat(s.quantity || 0),
           days_until_expiry,
           is_expired: days_until_expiry < 0,
         };
@@ -289,9 +341,9 @@ function buildCurrentStockFilters(query, scopeLoc = null) {
   }
   if (category_id) { params.push(category_id); conditions.push(`p.category_id = $${params.length}`); }
   if (product_id) { params.push(product_id); conditions.push(`s.product_id = $${params.length}`); }
-  if (status === 'out_of_stock') conditions.push(`s.quantity <= 0`);
-  else if (status === 'low_stock') conditions.push(`s.quantity > 0 and s.quantity <= p.low_stock_threshold`);
-  else if (status === 'in_stock') conditions.push(`s.quantity > p.low_stock_threshold`);
+  if (status === 'out_of_stock') conditions.push(`${AVAILABLE_SQL} <= 0`);
+  else if (status === 'low_stock') conditions.push(`${AVAILABLE_SQL} > 0 and ${AVAILABLE_SQL} <= ${THRESHOLD_SQL}`);
+  else if (status === 'in_stock') conditions.push(`${AVAILABLE_SQL} > ${THRESHOLD_SQL}`);
   return { where: conditions.length ? `where ${conditions.join(' and ')}` : '', params };
 }
 
@@ -307,8 +359,8 @@ router.get('/current-stock', async (req, res) => {
                 c.name as category_name, c.color as category_color,
                 jsonb_build_object('id', l.id, 'name', l.name, 'cluster_id', l.cluster_id) as locations,
                 cl.name as cluster_name,
-                case when s.quantity <= 0 then 'out_of_stock'
-                     when s.quantity <= p.low_stock_threshold then 'low_stock'
+                case when ${AVAILABLE_SQL} <= 0 then 'out_of_stock'
+                     when ${AVAILABLE_SQL} <= ${THRESHOLD_SQL} then 'low_stock'
                      else 'in_stock' end as stock_status
          from stock s
          join products p on p.id = s.product_id
@@ -337,8 +389,8 @@ router.get('/current-stock/export/csv', async (req, res) => {
         `select p.name as product_name, p.sku as product_sku, c.name as category_name,
                 l.name as location_name, s.quantity, s.reserved_quantity, s.in_transit_quantity, s.damaged_quantity,
                 p.low_stock_threshold,
-                case when s.quantity <= 0 then 'Out of Stock'
-                     when s.quantity <= p.low_stock_threshold then 'Low Stock'
+                case when ${AVAILABLE_SQL} <= 0 then 'Out of Stock'
+                     when ${AVAILABLE_SQL} <= ${THRESHOLD_SQL} then 'Low Stock'
                      else 'In Stock' end as stock_status
          from stock s
          join products p on p.id = s.product_id
@@ -405,7 +457,7 @@ router.get('/product/:id', async (req, res) => {
       let stockWhere = 'where s.product_id = $1';
       if (scopeLoc) { stockParams.push(scopeLoc); stockWhere += ` and s.location_id = $${stockParams.length}`; }
       const { rows: stockData } = await client.query(
-        `select s.quantity, s.location_id, l.id as loc_id, l.name as loc_name
+        `select s.quantity, s.reserved_quantity, s.location_id, l.id as loc_id, l.name as loc_name
          from stock s join locations l on l.id = s.location_id
          ${stockWhere}`,
         stockParams
@@ -460,7 +512,7 @@ router.get('/product/:id', async (req, res) => {
         .sort((a, b) => b.quantity - a.quantity);
 
       const currentStock = byLocation.reduce((sum, l) => sum + l.quantity, 0);
-      const threshold = product.low_stock_threshold || 10;
+      const threshold = product.low_stock_threshold ?? 10; // 0 is a real threshold
 
       return {
         product: {
@@ -476,7 +528,10 @@ router.get('/product/:id', async (req, res) => {
         summary: {
           current_stock: currentStock,
           low_stock_threshold: threshold,
-          is_low_stock: currentStock <= threshold,
+          // Low when ANY warehouse in scope is low/out on AVAILABLE stock
+          // (per-warehouse alert rule), not when the summed total is.
+          // Carried rule: warehouses without a stock row don't count.
+          is_low_stock: stockData.some((s) => stockLevel(s, product.low_stock_threshold).stock_level !== 'in_stock'),
           total_in: totalIn,
           total_out: totalOut,
           total_transfer: totalTransfer,
@@ -512,7 +567,15 @@ function round3(n) {
   return Math.round((n + Number.EPSILON) * 1000) / 1000;
 }
 
-// GET /reports/inventory-movement?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD&product_id=<optional>
+// "search" query param → an ILIKE pattern (trimmed, case-insensitive,
+// partial; %/_ escaped), or null when blank.
+function productSearchLike(raw) {
+  const q = String(raw ?? '').trim().slice(0, 100);
+  if (!q) return null;
+  return `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+}
+
+// GET /reports/inventory-movement?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD&product_id=<optional>&tz=<minutes east of UTC>
 // Per-product Opening/Stock In/Stock Out/Closing for a custom date range, computed by
 // replaying the stock_transactions ledger chronologically per (product, location) and
 // summing across locations. 'adjustment' rows store an absolute new quantity (not a
@@ -521,12 +584,15 @@ function round3(n) {
 // opening + stock_in - stock_out === closing true even when adjustments occur mid-range.
 router.get('/inventory-movement', async (req, res) => {
   try {
-    const { from_date, to_date, product_id } = req.query;
+    const { from_date, to_date, product_id, tz } = req.query;
     if (!from_date || !to_date) return fail(res, 'from_date and to_date are required', 400);
+    const searchLike = productSearchLike(req.query.search);
 
-    const fromTime = new Date(`${from_date}T00:00:00.000Z`).getTime();
-    const toTime = new Date(`${to_date}T23:59:59.999Z`).getTime();
-    if (Number.isNaN(fromTime) || Number.isNaN(toTime)) return fail(res, 'Invalid from_date/to_date', 400);
+    // Local calendar days in the caller's timezone (`tz` = minutes east of UTC);
+    // the whole to_date day is included. See utils/dateRange.js.
+    const { fromIso, toExclusiveIso } = resolveDateBounds({ from_date, to_date, tz });
+    const fromTime = new Date(fromIso).getTime();
+    const toTime = new Date(toExclusiveIso).getTime() - 1; // inclusive upper bound (ms)
 
     const scopeLoc = scopeLocationId(req);
 
@@ -534,6 +600,7 @@ router.get('/inventory-movement', async (req, res) => {
       const params = [];
       let where = 'where is_active = true';
       if (product_id) { params.push(product_id); where += ` and id = $${params.length}`; }
+      if (searchLike) { params.push(searchLike); where += ` and (name ilike $${params.length} or sku ilike $${params.length})`; }
       const { rows: products } = await client.query(`select id, sku, name, unit from products ${where} order by name`, params);
       if (!products.length) return { from_date, to_date, rows: [] };
 
@@ -645,6 +712,134 @@ router.get('/inventory-movement', async (req, res) => {
     });
 
     return ok(res, result);
+  } catch (err) {
+    return fail(res, err.message, err.status || 400);
+  }
+});
+
+// GET /reports/inventory-movement/summary
+//   ?from_date=&to_date=&group_by=organization|product|warehouse
+//   &product_id=&location_id=&tz=
+// Returns category totals (for a pie chart: stock_in / stock_out / transfer /
+// damaged) plus a table broken down by the chosen dimension. Transfers are
+// counted once at organization/product level, but shown on BOTH participating
+// warehouses at warehouse level (so each warehouse's real activity is visible).
+router.get('/inventory-movement/summary', async (req, res) => {
+  try {
+    const { from_date, to_date, product_id, location_id, tz } = req.query;
+    const searchLike = productSearchLike(req.query.search);
+    const groupBy = ['organization', 'product', 'warehouse'].includes(req.query.group_by)
+      ? req.query.group_by
+      : 'organization';
+    if (!from_date || !to_date) return fail(res, 'from_date and to_date are required', 400);
+    // Local calendar days in the caller's timezone (`tz`); whole to_date day included.
+    const { fromIso, toExclusiveIso } = resolveDateBounds({ from_date, to_date, tz });
+
+    const scopeLoc = scopeLocationId(req); // manager/staff forced to own warehouse
+    const effectiveLoc = scopeLoc || location_id || null;
+
+    const data = await withTenant(req.user.tenant_schema, async (client) => {
+      const params = [fromIso, toExclusiveIso];
+      // Archived products are excluded, matching the per-product rows.
+      let txFilter = 'created_at >= $1 and created_at < $2 and product_id in (select id from products where is_active = true)';
+      if (product_id) { params.push(product_id); txFilter += ` and product_id = $${params.length}`; }
+      // Optional name / item-code search: narrows the pie, totals and every
+      // breakdown view consistently (filtering happens before aggregation).
+      if (searchLike) {
+        params.push(searchLike);
+        txFilter += ` and product_id in (select id from products where name ilike $${params.length} or sku ilike $${params.length})`;
+      }
+
+      const { rows: mv } = await client.query(
+        `with tx as (
+           select product_id, from_location_id, to_location_id, transaction_type, quantity
+           from stock_transactions
+           where ${txFilter}
+         ),
+         mv as (
+           select to_location_id   as loc, product_id, 'stock_in'     as cat, quantity as qty from tx where transaction_type = 'in'       and to_location_id   is not null
+           union all
+           select from_location_id as loc, product_id, 'stock_out'    as cat, quantity as qty from tx where transaction_type = 'out'      and from_location_id is not null
+           union all
+           select from_location_id as loc, product_id, 'transfer_out' as cat, quantity as qty from tx where transaction_type = 'transfer' and from_location_id is not null
+           union all
+           select to_location_id   as loc, product_id, 'transfer_in'  as cat, quantity as qty from tx where transaction_type = 'transfer' and to_location_id   is not null
+           union all
+           select coalesce(from_location_id, to_location_id) as loc, product_id, 'damaged' as cat, quantity as qty from tx where transaction_type = 'damage'
+         )
+         select loc, product_id, cat, sum(qty)::float8 as qty
+         from mv
+         group by loc, product_id, cat`,
+        params
+      );
+
+      // Warehouse scope/filter (a transfer "participates" in a warehouse if it
+      // is either side).
+      const filtered = effectiveLoc ? mv.filter((r) => r.loc === effectiveLoc) : mv;
+
+      const blank = () => ({ stock_in: 0, stock_out: 0, transfer_out: 0, transfer_in: 0, damaged: 0 });
+      const agg = (map, key, r) => {
+        if (!map.has(key)) map.set(key, blank());
+        map.get(key)[r.cat] += r.qty;
+      };
+
+      const grand = blank();
+      for (const r of filtered) grand[r.cat] += r.qty;
+
+      // Display categories (transfer counted once at org/product level).
+      const toCats = (c, wh) => ({
+        stock_in: round3(c.stock_in),
+        stock_out: round3(c.stock_out),
+        transfer: round3(wh ? c.transfer_out + c.transfer_in : c.transfer_out),
+        damaged: round3(c.damaged),
+        net: round3(
+          wh
+            ? c.stock_in + c.transfer_in - c.stock_out - c.transfer_out - c.damaged
+            : c.stock_in - c.stock_out - c.damaged
+        ),
+      });
+
+      // When scoped to a single warehouse (via filter or role), every mode is
+      // "within that warehouse", so transfers count as participation (in+out)
+      // and net is the warehouse-local change. Otherwise org/product count a
+      // transfer once.
+      const scoped = !!effectiveLoc;
+
+      const totals = toCats(grand, scoped);
+
+      let rows = [];
+      if (groupBy === 'product') {
+        const byProd = new Map();
+        for (const r of filtered) if (r.product_id) agg(byProd, r.product_id, r);
+        if (byProd.size) {
+          const ids = [...byProd.keys()];
+          const { rows: prods } = await client.query('select id, sku, name from products where id = any($1)', [ids]);
+          const pmap = new Map(prods.map((p) => [p.id, p]));
+          rows = [...byProd.entries()].map(([id, c]) => ({
+            key: id, label: pmap.get(id)?.name || 'Unknown product', sub: pmap.get(id)?.sku || '', ...toCats(c, scoped),
+          }));
+          rows.sort((a, b) => a.label.localeCompare(b.label));
+        }
+      } else if (groupBy === 'warehouse') {
+        const byLoc = new Map();
+        for (const r of filtered) if (r.loc) agg(byLoc, r.loc, r);
+        if (byLoc.size) {
+          const ids = [...byLoc.keys()];
+          const { rows: locs } = await client.query('select id, name from locations where id = any($1)', [ids]);
+          const lmap = new Map(locs.map((l) => [l.id, l.name]));
+          rows = [...byLoc.entries()].map(([id, c]) => ({
+            key: id, label: lmap.get(id) || 'Unknown warehouse', sub: '', ...toCats(c, true),
+          }));
+          rows.sort((a, b) => a.label.localeCompare(b.label));
+        }
+      } else {
+        rows = [{ key: 'organization', label: 'Organization', sub: '', ...toCats(grand, scoped) }];
+      }
+
+      return { group_by: groupBy, from_date, to_date, totals, rows };
+    });
+
+    return ok(res, data);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }

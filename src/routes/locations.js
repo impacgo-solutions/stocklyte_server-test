@@ -64,6 +64,7 @@ router.post('/', requireRole('admin'), async (req, res) => {
   if (coordError) return fail(res, coordError);
   try {
     const location = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
+      await assertClusterExists(client, cluster_id);
       const { rows } = await client.query(
         'insert into locations (name, address, cluster_id, latitude, longitude) values ($1, $2, $3, $4, $5) returning *',
         [name, address || null, cluster_id || null, latitude ?? null, longitude ?? null]
@@ -76,6 +77,24 @@ router.post('/', requireRole('admin'), async (req, res) => {
   }
 });
 
+// Optional field on PUT: undefined = leave unchanged; null / '' (after trim)
+// = clear to NULL; anything else = set. Returns [provided, value].
+function optionalText(v) {
+  if (v === undefined) return [false, null];
+  if (v === null) return [true, null];
+  const t = String(v).trim();
+  return [true, t === '' ? null : t];
+}
+
+// A referenced cluster must exist — a clean 400 instead of a raw FK /
+// uuid-syntax error. null/undefined/'' (no cluster) is fine.
+async function assertClusterExists(client, clusterId) {
+  if (clusterId === undefined || clusterId === null || clusterId === '') return;
+  const ok = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(clusterId))
+    && (await client.query('select 1 from clusters where id = $1', [clusterId])).rowCount > 0;
+  if (!ok) throw Object.assign(new Error('Cluster not found'), { status: 400 });
+}
+
 // PUT /locations/:id — admin only
 router.put('/:id', requireRole('admin'), async (req, res) => {
   const { name, address, is_active, cluster_id, latitude, longitude } = req.body;
@@ -83,24 +102,28 @@ router.put('/:id', requireRole('admin'), async (req, res) => {
   if (coordError) return fail(res, coordError);
   try {
     const location = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
+      await assertClusterExists(client, cluster_id);
       const { rows } = await client.query(
         `update locations set
            name = coalesce($2, name),
-           address = coalesce($3, address),
+           address = case when $3 then $9 else address end,
            is_active = coalesce($4, is_active),
            cluster_id = case when $5 then null else coalesce($6, cluster_id) end,
-           latitude = coalesce($7, latitude),
-           longitude = coalesce($8, longitude)
+           latitude = case when $7 then $10::float8 else latitude end,
+           longitude = case when $8 then $11::float8 else longitude end
          where id = $1 returning *`,
         [
           req.params.id,
           name ?? null,
-          address ?? null,
+          optionalText(address)[0],
           is_active === undefined ? null : (is_active === true || is_active === 'true'),
           cluster_id === null,
           cluster_id ?? null,
-          latitude ?? null,
-          longitude ?? null,
+          optionalText(latitude)[0],
+          optionalText(longitude)[0],
+          optionalText(address)[1],
+          optionalText(latitude)[1] === null ? null : Number(optionalText(latitude)[1]),
+          optionalText(longitude)[1] === null ? null : Number(optionalText(longitude)[1]),
         ]
       );
       return rows[0] || null;
@@ -116,7 +139,8 @@ router.put('/:id', requireRole('admin'), async (req, res) => {
 router.delete('/:id', requireRole('admin'), async (req, res) => {
   try {
     await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
-      await client.query('delete from locations where id = $1', [req.params.id]);
+      const { rowCount } = await client.query('delete from locations where id = $1', [req.params.id]);
+      if (!rowCount) throw Object.assign(new Error('Location not found'), { status: 404 });
     });
     return ok(res, { deleted: true });
   } catch (err) {
@@ -124,7 +148,7 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
     if (err.code === '23503') {
       return fail(res, 'Cannot delete location because it still has stock. Transfer or remove all stock first.', 409);
     }
-    return fail(res, err.message);
+    return fail(res, err.message, err.status || 400);
   }
 });
 

@@ -4,7 +4,7 @@ const { stringify } = require('csv-stringify/sync');
 const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
-const { ok, fail, paginate } = require('../utils/response');
+const { ok, fail, paginate, pageParams } = require('../utils/response');
 const { scopeLocationId } = require('../utils/reportScope');
 
 router.use(authenticate, checkSubscription);
@@ -65,7 +65,7 @@ function rowToPrediction(row, horizonDays, lookbackDays) {
   const totalOutQty = parseFloat(row.total_out_qty || 0);
   const recentHalfQty = parseFloat(row.recent_half_qty || 0);
   const olderHalfQty = parseFloat(row.older_half_qty || 0);
-  const reorderLevel = parseFloat(row.low_stock_threshold || 10);
+  const reorderLevel = parseFloat(row.low_stock_threshold ?? 10);
 
   const metrics = deriveMetrics({ currentStock, totalOutQty, recentHalfQty, olderHalfQty, reorderLevel, lookbackDays, horizonDays });
 
@@ -155,7 +155,8 @@ function readHorizonLookback(query) {
 
 // GET /predictions/products?location_id=&category_id=&q=&risk=&horizon=&lookback=&page=&limit=
 router.get('/products', async (req, res) => {
-  const { category_id, product_id, q, risk, page = 1, limit = 20 } = req.query;
+  const { category_id, product_id, q, risk } = req.query;
+  const { page: pageN, limit: limitN } = pageParams(req.query.page, req.query.limit);
   try {
     const scopeLoc = scopeLocationId(req);
     const locationId = scopeLoc || req.query.location_id || null;
@@ -169,11 +170,11 @@ router.get('/products', async (req, res) => {
     });
 
     const total = predictions.length;
-    const pageNum = Number(page);
-    const limitNum = Number(limit);
+    const pageNum = pageN;
+    const limitNum = limitN;
     const start = (pageNum - 1) * limitNum;
     const pageRows = predictions.slice(start, start + limitNum);
-    return paginate(res, pageRows, total, page, limit);
+    return paginate(res, pageRows, total, pageN, limitN);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }

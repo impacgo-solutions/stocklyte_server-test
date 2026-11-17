@@ -24,6 +24,8 @@ const TABLES = [
   'transfer_items',
   'transfer_status_history',
   'cluster_relationships',
+  // migrations/035 — per-(product, location) low-stock alert state
+  'stock_alerts',
 ];
 
 // Foreign keys are never copied by `LIKE ... INCLUDING ALL` — Postgres only carries over
@@ -36,7 +38,7 @@ function foreignKeyStatements(schemaName) {
     `alter table ${q('products')} add constraint products_category_id_fkey foreign key (category_id) references ${q('categories')}(id) on delete set null`,
     `alter table ${q('stock')} add constraint stock_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete cascade`,
     `alter table ${q('stock')} add constraint stock_location_id_fkey foreign key (location_id) references ${q('locations')}(id) on delete cascade`,
-    `alter table ${q('stock_transactions')} add constraint stock_transactions_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete cascade`,
+    `alter table ${q('stock_transactions')} add constraint stock_transactions_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete restrict`,
     `alter table ${q('stock_transactions')} add constraint stock_transactions_from_location_id_fkey foreign key (from_location_id) references ${q('locations')}(id) on delete set null`,
     `alter table ${q('stock_transactions')} add constraint stock_transactions_to_location_id_fkey foreign key (to_location_id) references ${q('locations')}(id) on delete set null`,
     `alter table ${q('stock_transactions')} add constraint stock_transactions_performed_by_fkey foreign key (performed_by) references ${q('admin_users')}(id) on delete set null`,
@@ -53,15 +55,15 @@ function foreignKeyStatements(schemaName) {
     `alter table ${q('bin_stock')} add constraint bin_stock_bin_id_fkey foreign key (bin_id) references ${q('bins')}(id) on delete cascade`,
     `alter table ${q('location_routing_rules')} add constraint location_routing_rules_source_location_id_fkey foreign key (source_location_id) references ${q('locations')}(id) on delete cascade`,
     `alter table ${q('location_routing_rules')} add constraint location_routing_rules_target_location_id_fkey foreign key (target_location_id) references ${q('locations')}(id) on delete cascade`,
-    `alter table ${q('product_requests')} add constraint product_requests_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete cascade`,
+    `alter table ${q('product_requests')} add constraint product_requests_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete restrict`,
     `alter table ${q('product_requests')} add constraint product_requests_requested_by_fkey foreign key (requested_by) references ${q('admin_users')}(id) on delete set null`,
     `alter table ${q('product_requests')} add constraint product_requests_source_location_id_fkey foreign key (source_location_id) references ${q('locations')}(id) on delete restrict`,
     `alter table ${q('product_requests')} add constraint product_requests_current_target_location_id_fkey foreign key (current_target_location_id) references ${q('locations')}(id) on delete set null`,
     `alter table ${q('product_requests')} add constraint product_requests_cancelled_by_fkey foreign key (cancelled_by) references ${q('admin_users')}(id) on delete set null`,
-    `alter table ${q('product_request_routes')} add constraint product_request_routes_request_id_fkey foreign key (request_id) references ${q('product_requests')}(id) on delete cascade`,
+    `alter table ${q('product_request_routes')} add constraint product_request_routes_request_id_fkey foreign key (request_id) references ${q('product_requests')}(id) on delete restrict`,
     `alter table ${q('product_request_routes')} add constraint product_request_routes_target_location_id_fkey foreign key (target_location_id) references ${q('locations')}(id) on delete restrict`,
     `alter table ${q('product_request_routes')} add constraint product_request_routes_decided_by_fkey foreign key (decided_by) references ${q('admin_users')}(id) on delete set null`,
-    `alter table ${q('product_request_status_history')} add constraint product_request_status_history_request_id_fkey foreign key (request_id) references ${q('product_requests')}(id) on delete cascade`,
+    `alter table ${q('product_request_status_history')} add constraint product_request_status_history_request_id_fkey foreign key (request_id) references ${q('product_requests')}(id) on delete restrict`,
     `alter table ${q('product_request_status_history')} add constraint product_request_status_history_location_id_fkey foreign key (location_id) references ${q('locations')}(id) on delete set null`,
     `alter table ${q('product_request_status_history')} add constraint product_request_status_history_performed_by_fkey foreign key (performed_by) references ${q('admin_users')}(id) on delete set null`,
     `alter table ${q('stock_transactions')} add constraint stock_transactions_related_request_id_fkey foreign key (related_request_id) references ${q('product_requests')}(id) on delete set null`,
@@ -75,10 +77,14 @@ function foreignKeyStatements(schemaName) {
     `alter table ${q('transfers')} add constraint transfers_received_by_fkey foreign key (received_by) references ${q('admin_users')}(id) on delete set null`,
     `alter table ${q('transfers')} add constraint transfers_rejected_by_fkey foreign key (rejected_by) references ${q('admin_users')}(id) on delete set null`,
     `alter table ${q('transfers')} add constraint transfers_cancelled_by_fkey foreign key (cancelled_by) references ${q('admin_users')}(id) on delete set null`,
-    `alter table ${q('transfer_items')} add constraint transfer_items_transfer_id_fkey foreign key (transfer_id) references ${q('transfers')}(id) on delete cascade`,
-    `alter table ${q('transfer_items')} add constraint transfer_items_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete cascade`,
-    `alter table ${q('transfer_status_history')} add constraint transfer_status_history_transfer_id_fkey foreign key (transfer_id) references ${q('transfers')}(id) on delete cascade`,
+    `alter table ${q('transfer_items')} add constraint transfer_items_transfer_id_fkey foreign key (transfer_id) references ${q('transfers')}(id) on delete restrict`,
+    `alter table ${q('transfer_items')} add constraint transfer_items_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete restrict`,
+    `alter table ${q('transfer_status_history')} add constraint transfer_status_history_transfer_id_fkey foreign key (transfer_id) references ${q('transfers')}(id) on delete restrict`,
     `alter table ${q('transfer_status_history')} add constraint transfer_status_history_performed_by_fkey foreign key (performed_by) references ${q('admin_users')}(id) on delete set null`,
+    // Rack-level stock tracking (migrations 012/013) — previously missing here, so
+    // newly provisioned tenants had no FK on these columns.
+    `alter table ${q('stock_transactions')} add constraint stock_transactions_from_rack_id_fkey foreign key (from_rack_id) references ${q('racks')}(id) on delete set null`,
+    `alter table ${q('stock_transactions')} add constraint stock_transactions_to_rack_id_fkey foreign key (to_rack_id) references ${q('racks')}(id) on delete set null`,
     `alter table ${q('stock_transactions')} add constraint stock_transactions_related_transfer_id_fkey foreign key (related_transfer_id) references ${q('transfers')}(id) on delete set null`,
     // Hierarchy-based approval routing — inert until 008_transfer_approval_hierarchy_template.sql
     // has actually been applied to `template` (these columns don't exist until then).
@@ -87,6 +93,10 @@ function foreignKeyStatements(schemaName) {
     // Cluster Relationship Management
     `alter table ${q('cluster_relationships')} add constraint cluster_relationships_source_cluster_id_fkey foreign key (source_cluster_id) references ${q('clusters')}(id) on delete cascade`,
     `alter table ${q('cluster_relationships')} add constraint cluster_relationships_target_cluster_id_fkey foreign key (target_cluster_id) references ${q('clusters')}(id) on delete cascade`,
+    // Per-warehouse low-stock alerts (migrations/035)
+    `alter table ${q('notifications')} add constraint notifications_related_location_id_fkey foreign key (related_location_id) references ${q('locations')}(id) on delete set null`,
+    `alter table ${q('stock_alerts')} add constraint stock_alerts_product_id_fkey foreign key (product_id) references ${q('products')}(id) on delete cascade`,
+    `alter table ${q('stock_alerts')} add constraint stock_alerts_location_id_fkey foreign key (location_id) references ${q('locations')}(id) on delete cascade`,
   ];
 }
 
@@ -113,6 +123,12 @@ const FUNCTION_NAMES = [
   'ship_transfer',
   'receive_transfer',
   'cancel_transfer',
+  // migrations/027 — blocks deleting stock/rack_stock/bin_stock rows that still hold units
+  'guard_stock_row_delete',
+  // migrations/031 — keep rack/bin allocations <= the stock that backs them
+  'release_rack_allocations',
+  'release_bin_allocations',
+  'guard_allocation_limit',
 ];
 
 // Trigger structure is stable and small enough to hand-maintain here rather than
@@ -125,7 +141,8 @@ function triggerStatements(schemaName) {
     `create trigger audit_products after insert or update or delete on ${q('products')} for each row execute function ${q('audit_trigger_func')}()`,
     `create trigger audit_stock after insert or update or delete on ${q('stock')} for each row execute function ${q('audit_trigger_func')}()`,
     `create trigger audit_locations after insert or update or delete on ${q('locations')} for each row execute function ${q('audit_trigger_func')}()`,
-    `create trigger stock_low_stock_check after insert or update of quantity on ${q('stock')} for each row execute function ${q('notify_low_stock')}()`,
+    // migrations/035: also fires on reserved_quantity — alerts use AVAILABLE stock.
+    `create trigger stock_low_stock_check after insert or update of quantity, reserved_quantity on ${q('stock')} for each row execute function ${q('notify_low_stock')}()`,
     `create trigger product_requests_updated_at before update on ${q('product_requests')} for each row execute function ${q('update_updated_at')}()`,
     `create trigger audit_product_requests after insert or update or delete on ${q('product_requests')} for each row execute function ${q('audit_trigger_func')}()`,
     `create trigger location_routing_rules_updated_at before update on ${q('location_routing_rules')} for each row execute function ${q('update_updated_at')}()`,
@@ -133,6 +150,18 @@ function triggerStatements(schemaName) {
     `create trigger bin_stock_updated_at before update on ${q('bin_stock')} for each row execute function ${q('update_updated_at')}()`,
     `create trigger transfers_updated_at before update on ${q('transfers')} for each row execute function ${q('update_updated_at')}()`,
     `create trigger audit_transfers after insert or update or delete on ${q('transfers')} for each row execute function ${q('audit_trigger_func')}()`,
+    // migrations/027 (H5): a cascade from a deleted location/product/rack/bin may only
+    // remove EMPTY stock rows; anything still holding units raises 23503 instead.
+    `create trigger stock_guard_delete before delete on ${q('stock')} for each row execute function ${q('guard_stock_row_delete')}()`,
+    `create trigger rack_stock_guard_delete before delete on ${q('rack_stock')} for each row execute function ${q('guard_stock_row_delete')}()`,
+    `create trigger bin_stock_guard_delete before delete on ${q('bin_stock')} for each row execute function ${q('guard_stock_row_delete')}()`,
+    // migrations/031: on-hand drops release rack allocations (largest first), rack
+    // allocation drops release bin allocations, and allocations can never grow
+    // beyond what backs them.
+    `create trigger stock_release_rack_allocations after update of quantity on ${q('stock')} for each row when (new.quantity < old.quantity) execute function ${q('release_rack_allocations')}()`,
+    `create trigger rack_stock_release_bin_allocations after update of quantity on ${q('rack_stock')} for each row when (new.quantity < old.quantity) execute function ${q('release_bin_allocations')}()`,
+    `create trigger rack_stock_guard_allocation before insert or update of quantity on ${q('rack_stock')} for each row execute function ${q('guard_allocation_limit')}()`,
+    `create trigger bin_stock_guard_allocation before insert or update of quantity on ${q('bin_stock')} for each row execute function ${q('guard_allocation_limit')}()`,
   ];
 }
 
@@ -161,6 +190,72 @@ async function generateUniqueSchemaName(client, companyName) {
   }
 }
 
+// `create table ... (like template.x including all)` copies every index and unique /
+// primary-key constraint, but Postgres auto-generates their NAMES (e.g.
+// `stock_transactions_created_at_idx` instead of the template's
+// `stock_transactions_created_idx`). Later migrations address indexes/constraints by the
+// template's names (`create index if not exists <name>`, `drop constraint if exists
+// <name>`), so a drifted name silently yields duplicate indexes or no-op drops on newly
+// provisioned tenants. Rename each cloned index to the template's name, matching on
+// (table, uniqueness, definition after "USING"). Two passes (temp name, then final) so a
+// swap between two cloned names can never collide mid-way.
+async function alignIndexNamesWithTemplate(client, schemaName) {
+  const sql = `
+    select i.tablename, i.indexname,
+           i.indexdef ~* '^create unique index' as is_unique,
+           substring(i.indexdef from ' USING .*$') as body,
+           exists (select 1 from pg_constraint co where co.conindid = (quote_ident(i.schemaname) || '.' || quote_ident(i.indexname))::regclass) as is_constraint
+    from pg_indexes i
+    where i.schemaname = $1 and i.tablename = any($2)
+    order by i.tablename, i.indexname`;
+  const { rows: tmpl } = await client.query(sql, ['template', TABLES]);
+  const { rows: mine } = await client.query(sql, [schemaName, TABLES]);
+
+  const keyOf = (r) => `${r.tablename}|${r.is_unique}|${r.body}`;
+  const wanted = new Map();
+  for (const r of tmpl) {
+    const k = keyOf(r);
+    if (!wanted.has(k)) wanted.set(k, []);
+    wanted.get(k).push(r.indexname);
+  }
+
+  const renames = [];
+  for (const r of mine) {
+    const names = wanted.get(keyOf(r));
+    if (!names || names.length === 0) continue;
+    const target = names.shift();
+    if (target !== r.indexname) renames.push({ ...r, target });
+  }
+
+  const rename = async (r, from, to) => {
+    if (r.is_constraint) {
+      await client.query(`alter table "${schemaName}"."${r.tablename}" rename constraint "${from}" to "${to}"`);
+    } else {
+      await client.query(`alter index "${schemaName}"."${from}" rename to "${to}"`);
+    }
+  };
+  for (const [i, r] of renames.entries()) await rename(r, r.indexname, `__prov_tmp_${i}`);
+  for (const [i, r] of renames.entries()) await rename(r, `__prov_tmp_${i}`, r.target);
+}
+
+// `like ... including all` does not carry the table's row-level-security flags. Mirror
+// whatever the template has (RLS enabled with no policies only restricts non-owner roles
+// such as Supabase's anon/authenticated; the backend's own role creates — and so owns —
+// these tables and is unaffected).
+async function mirrorRowLevelSecurity(client, schemaName) {
+  const { rows } = await client.query(
+    `select c.relname, c.relrowsecurity, c.relforcerowsecurity
+     from pg_class c join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'template' and c.relkind = 'r' and c.relname = any($1)
+       and (c.relrowsecurity or c.relforcerowsecurity)`,
+    [TABLES]
+  );
+  for (const r of rows) {
+    if (r.relrowsecurity) await client.query(`alter table "${schemaName}"."${r.relname}" enable row level security`);
+    if (r.relforcerowsecurity) await client.query(`alter table "${schemaName}"."${r.relname}" force row level security`);
+  }
+}
+
 // Clones supabase/template_schema.sql's `template` schema into a brand new schema named
 // `schemaName`, inside a single transaction — any failure rolls back the whole thing so a
 // half-created tenant schema never lingers.
@@ -175,6 +270,9 @@ async function createTenantSchema(schemaName) {
     for (const table of TABLES) {
       await client.query(`create table "${schemaName}"."${table}" (like template."${table}" including all)`);
     }
+
+    await alignIndexNamesWithTemplate(client, schemaName);
+    await mirrorRowLevelSecurity(client, schemaName);
 
     for (const stmt of foreignKeyStatements(schemaName)) {
       await client.query(stmt);
@@ -199,7 +297,9 @@ async function createTenantSchema(schemaName) {
       // definitions is the schema-qualifier on the function name and the
       // `SET search_path TO 'template', 'public'` clause — swapping both at once
       // is what re-homes the cloned function to the new schema.
-      const rewritten = def.replace(/template/g, schemaName);
+      // Word-boundary match (same as migrations/028's regexp_replace(\mtemplate\M)) so
+      // an identifier merely containing the substring is never rewritten.
+      const rewritten = def.replace(/\btemplate\b/g, schemaName);
       await client.query(rewritten);
     }
 

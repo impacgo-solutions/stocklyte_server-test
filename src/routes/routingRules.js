@@ -33,7 +33,7 @@ router.get('/', async (req, res) => {
     });
     return ok(res, rules);
   } catch (err) {
-    return fail(res, err.message);
+    return fail(res, err);
   }
 });
 
@@ -83,7 +83,7 @@ router.post('/generate', async (req, res) => {
     });
     return ok(res, result, 201);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -122,7 +122,7 @@ router.post('/', async (req, res) => {
     return ok(res, rule, 201);
   } catch (err) {
     if (err.code === '23505') return fail(res, 'A rule for this source+target (or this priority) already exists', 409);
-    return fail(res, err.message);
+    return fail(res, err);
   }
 });
 
@@ -144,8 +144,27 @@ router.put('/:id', async (req, res) => {
     }
   }
 
+  let p = null;
+  if (priority != null) {
+    p = parseInt(priority, 10);
+    if (isNaN(p) || p < 1) return fail(res, 'priority must be a positive integer (1 = tried first)');
+  }
+
   try {
     const rule = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
+      // A rule may never route a source back to itself (also enforced by the
+      // location_routing_rules_source_ne_target CHECK, but that surfaced as a
+      // raw constraint error).
+      if (target_location_id) {
+        const { rows: existing } = await client.query(
+          'select source_location_id from location_routing_rules where id = $1 for update',
+          [req.params.id]
+        );
+        if (!existing[0]) return null;
+        if (existing[0].source_location_id === target_location_id) {
+          throw Object.assign(new Error('source and target locations must differ'), { status: 400 });
+        }
+      }
       const { rows } = await client.query(
         `update location_routing_rules set
            target_location_id = coalesce($2, target_location_id),
@@ -158,7 +177,7 @@ router.put('/:id', async (req, res) => {
         [
           req.params.id,
           target_location_id || null,
-          priority != null ? parseInt(priority, 10) : null,
+          p,
           hasDist,
           hasDist ? dist : null,
           is_active === undefined ? null : (is_active === true || is_active === 'true'),
@@ -170,19 +189,24 @@ router.put('/:id', async (req, res) => {
     return ok(res, rule);
   } catch (err) {
     if (err.code === '23505') return fail(res, 'Another rule already uses that target or priority for this source location', 409);
-    return fail(res, err.message);
+    if (err.code === '23514') return fail(res, 'source and target locations must differ', 400);
+    if (err.code === '23503') return fail(res, 'Target location not found', 404);
+    if (err.code === '22P02') return fail(res, 'Invalid id format', 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
 // DELETE /routing-rules/:id
 router.delete('/:id', async (req, res) => {
   try {
-    await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
-      await client.query('delete from location_routing_rules where id = $1', [req.params.id]);
+    const deleted = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
+      const { rowCount } = await client.query('delete from location_routing_rules where id = $1', [req.params.id]);
+      return rowCount;
     });
+    if (!deleted) return fail(res, 'Routing rule not found', 404);
     return ok(res, { deleted: true });
   } catch (err) {
-    return fail(res, err.message);
+    return fail(res, err);
   }
 });
 

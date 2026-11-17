@@ -7,7 +7,7 @@ const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireMinRole } = require('../middleware/roleCheck');
 const idempotency = require('../middleware/idempotency');
-const { ok, fail, paginate } = require('../utils/response');
+const { ok, fail, paginate, pageParams } = require('../utils/response');
 const { notifyTransferEvent } = require('../utils/transferNotifications');
 const { scopeLocationId } = require('../utils/reportScope');
 
@@ -219,9 +219,12 @@ router.get('/reports/summary', async (req, res) => {
         params
       );
       const { rows: totalsRows } = await client.query(
-        `select count(distinct t.id)::int as total_transfers,
-                coalesce(sum(ti.quantity), 0) as total_quantity,
-                count(ti.id)::int as total_line_items
+        // Totals cover only transfers that represent real movement: drafts were never
+        // submitted and cancelled ones never moved stock. by_status still lists every
+        // status (including draft/cancelled) so nothing is hidden.
+        `select count(distinct t.id) filter (where t.status not in ('draft', 'cancelled'))::int as total_transfers,
+                coalesce(sum(ti.quantity) filter (where t.status not in ('draft', 'cancelled')), 0) as total_quantity,
+                (count(ti.id) filter (where t.status not in ('draft', 'cancelled')))::int as total_line_items
          from transfers t
          left join transfer_items ti on ti.transfer_id = t.id
          ${where}`,
@@ -238,7 +241,7 @@ router.get('/reports/summary', async (req, res) => {
     });
     return ok(res, summary);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -297,7 +300,7 @@ router.get('/export/csv', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="transfer-report-${Date.now()}.csv"`);
     res.send(csv);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -306,7 +309,7 @@ router.get('/export/csv', async (req, res) => {
 // GET /transfers — paginated, filterable. This is the Transfer History feed.
 router.get('/', async (req, res) => {
   const { page = 1, limit = 20 } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
   try {
     const scopeLoc = scopeLocationId(req);
     const { rows, count } = await withTenant(req.user.tenant_schema, async (client) => {
@@ -314,16 +317,16 @@ router.get('/', async (req, res) => {
       const { rows: countRows } = await client.query(`select count(*)::int as count from transfers t ${where}`, params);
       const count = countRows[0].count;
 
-      const limitParams = [...params, Number(limit), offset];
+      const limitParams = [...params, limitN, offset];
       const { rows } = await client.query(
         `${SELECT_HEADER} ${where} order by t.created_at desc limit $${limitParams.length - 1} offset $${limitParams.length}`,
         limitParams
       );
       return { rows, count };
     });
-    return paginate(res, rows, count, page, limit);
+    return paginate(res, rows, count, pageN, limitN);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -350,7 +353,7 @@ router.get('/:id', async (req, res) => {
     if (!result) return fail(res, 'Transfer not found', 404);
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 404);
+    return fail(res, err, err.status || 404);
   }
 });
 
@@ -404,7 +407,7 @@ router.post('/', requireMinRole('staff'), idempotency, async (req, res) => {
 
     return ok(res, created, 201);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -450,7 +453,7 @@ router.put('/:id', requireMinRole('staff'), async (req, res) => {
     });
     return ok(res, updated);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -462,11 +465,25 @@ router.delete('/:id', requireMinRole('staff'), async (req, res) => {
       if (!existing) throw Object.assign(new Error('Transfer not found'), { status: 404 });
       if (existing.status !== 'draft') throw Object.assign(new Error('Only a draft transfer can be deleted'), { status: 400 });
       assertSourceParty(req, existing.source_location_id);
+      // transfer_items / transfer_status_history reference transfers with ON
+      // DELETE RESTRICT (migrations/027, H5) so a non-draft transfer's line
+      // items and history can never be cascaded away. A draft has no stock
+      // effect, so its children are removed explicitly here — the status is
+      // re-checked under a row lock so a concurrent submit can't slip in.
+      const { rows: locked } = await client.query('select status from transfers where id = $1 for update', [req.params.id]);
+      if (!locked[0] || locked[0].status !== 'draft') {
+        throw Object.assign(new Error('Only a draft transfer can be deleted'), { status: 400 });
+      }
+      await client.query('delete from transfer_items where transfer_id = $1', [req.params.id]);
+      await client.query('delete from transfer_status_history where transfer_id = $1', [req.params.id]);
       await client.query('delete from transfers where id = $1', [req.params.id]);
     });
     return ok(res, { deleted: true });
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    if (err.code === '23503') {
+      return fail(res, 'This transfer is referenced by stock history and cannot be deleted', 409);
+    }
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -505,7 +522,7 @@ router.post('/:id/submit', requireMinRole('staff'), idempotency, async (req, res
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -547,7 +564,7 @@ router.post('/:id/approve', requireMinRole('staff'), idempotency, async (req, re
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -574,7 +591,7 @@ router.post('/:id/reject', requireMinRole('staff'), idempotency, async (req, res
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -603,7 +620,7 @@ router.post('/:id/ship', requireMinRole('staff'), idempotency, async (req, res) 
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -630,7 +647,7 @@ router.post('/:id/receive', requireMinRole('staff'), idempotency, async (req, re
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -646,6 +663,10 @@ router.post('/:id/reject-delivery', requireMinRole('staff'), idempotency, async 
   const { reason } = req.body;
   try {
     const result = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
+      // Lock the transfer row FIRST so two concurrent reject-delivery calls (or a
+      // race with receive) can't both pass the status check and double-credit the
+      // source. The second caller blocks here, then sees status='rejected'.
+      await client.query('select id from transfers where id = $1 for update', [req.params.id]);
       const before = await loadTransfer(client, req.params.id);
       if (!before) throw Object.assign(new Error('Transfer not found'), { status: 404 });
       if (before.status !== 'in_transit') {
@@ -655,13 +676,27 @@ router.post('/:id/reject-delivery', requireMinRole('staff'), idempotency, async 
 
       const { rows: items } = await client.query('select * from transfer_items where transfer_id = $1', [req.params.id]);
       for (const item of items) {
+        // The in-transit units must actually be there — never clamp silently
+        // (that would credit the source with stock that was never in transit).
+        const { rows: transitRows } = await client.query(
+          'select in_transit_quantity from stock where product_id = $1 and location_id = $2 for update',
+          [item.product_id, before.destination_location_id]
+        );
+        const inTransit = parseFloat(transitRows[0]?.in_transit_quantity ?? 0);
+        if (inTransit < parseFloat(item.quantity)) {
+          throw Object.assign(
+            new Error(`In-transit stock for this transfer is missing (in transit: ${inTransit}, expected: ${item.quantity}) — contact an administrator`),
+            { status: 409 }
+          );
+        }
         await client.query(
-          `update stock set in_transit_quantity = greatest(0, in_transit_quantity - $1)
+          `update stock set in_transit_quantity = in_transit_quantity - $1
            where product_id = $2 and location_id = $3`,
           [item.quantity, item.product_id, before.destination_location_id]
         );
         await client.query(
-          `update stock set quantity = quantity + $1 where product_id = $2 and location_id = $3`,
+          `insert into stock (product_id, location_id, quantity) values ($2, $3, $1)
+           on conflict (product_id, location_id) do update set quantity = stock.quantity + excluded.quantity`,
           [item.quantity, item.product_id, before.source_location_id]
         );
         await client.query(
@@ -700,7 +735,7 @@ router.post('/:id/reject-delivery', requireMinRole('staff'), idempotency, async 
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -731,7 +766,7 @@ router.post('/:id/cancel', requireMinRole('staff'), idempotency, async (req, res
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 

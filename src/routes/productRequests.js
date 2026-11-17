@@ -5,9 +5,10 @@ const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireMinRole } = require('../middleware/roleCheck');
 const idempotency = require('../middleware/idempotency');
-const { ok, fail, paginate } = require('../utils/response');
+const { ok, fail, paginate, pageParams } = require('../utils/response');
 const { notifyRequestEvent } = require('../utils/requestNotifications');
 const { scopeLocationId } = require('../utils/reportScope');
+const { resolveDateBounds } = require('../utils/dateRange');
 const { stringify } = require('csv-stringify/sync');
 
 router.use(authenticate, checkSubscription);
@@ -15,7 +16,7 @@ router.use(authenticate, checkSubscription);
 // Shared by GET /, /reports/summary and /export/csv so the Product Requests
 // report's export always matches whatever's filtered on screen.
 function buildRequestFilters(query, alias = 'pr', scopeLoc = null) {
-  const { status, product_id, category_id, location_id, cluster_id, from_date, to_date } = query;
+  const { status, product_id, category_id, location_id, cluster_id, from_date, to_date, tz } = query;
   const conditions = [];
   const params = [];
   if (status) { params.push(status); conditions.push(`${alias}.status = $${params.length}`); }
@@ -35,8 +36,11 @@ function buildRequestFilters(query, alias = 'pr', scopeLoc = null) {
       or ${alias}.current_target_location_id in (select id from locations where cluster_id = $${params.length})
     )`);
   }
-  if (from_date) { params.push(from_date); conditions.push(`${alias}.created_at >= $${params.length}`); }
-  if (to_date) { params.push(to_date); conditions.push(`${alias}.created_at < $${params.length}::date + interval '1 day'`); }
+  // Local calendar days in the caller's timezone (`tz`, minutes east of UTC);
+  // the whole to_date day is included. See utils/dateRange.js.
+  const { fromIso, toExclusiveIso } = resolveDateBounds({ from_date, to_date, tz });
+  if (fromIso) { params.push(fromIso); conditions.push(`${alias}.created_at >= $${params.length}`); }
+  if (toExclusiveIso) { params.push(toExclusiveIso); conditions.push(`${alias}.created_at < $${params.length}`); }
   // A manager/staff member only sees requests where their own warehouse is
   // the source or the (current) target — ANDed on, so it only narrows.
   if (scopeLoc) {
@@ -120,7 +124,7 @@ router.get('/reports/summary', async (req, res) => {
     });
     return ok(res, summary);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -166,14 +170,14 @@ router.get('/export/csv', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="product-requests-report-${Date.now()}.csv"`);
     res.send(csv);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
 // GET /product-requests — paginated, filterable
 router.get('/', async (req, res) => {
   const { page = 1, limit = 20 } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
 
   try {
     const scopeLoc = scopeLocationId(req);
@@ -183,16 +187,16 @@ router.get('/', async (req, res) => {
       const { rows: countRows } = await client.query(`select count(*)::int as count from product_requests pr ${where}`, params);
       const count = countRows[0].count;
 
-      const limitParams = [...params, Number(limit), offset];
+      const limitParams = [...params, limitN, offset];
       const { rows } = await client.query(
         `${SELECT_JOINED} ${where} order by pr.created_at desc limit $${limitParams.length - 1} offset $${limitParams.length}`,
         limitParams
       );
       return { rows, count };
     });
-    return paginate(res, rows, count, page, limit);
+    return paginate(res, rows, count, pageN, limitN);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -212,7 +216,7 @@ router.get('/:id', async (req, res) => {
     if (!result) return fail(res, 'Request not found', 404);
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 404);
+    return fail(res, err, err.status || 404);
   }
 });
 
@@ -225,8 +229,13 @@ router.post('/', requireMinRole('staff'), idempotency, async (req, res) => {
 
   if (!product_id || quantity == null) return fail(res, 'product_id and quantity are required');
   if (!source_location_id) return fail(res, 'source_location_id is required (your account has no default location)');
-  const qty = parseFloat(quantity);
-  if (isNaN(qty) || qty <= 0) return fail(res, 'quantity must be a positive number');
+  // A non-admin may only raise a request for their OWN warehouse.
+  if (req.user.role !== 'admin' && source_location_id !== req.user.location_id) {
+    return fail(res, 'You can only raise requests for your own warehouse', 403);
+  }
+  const qty = Number(String(quantity).trim());
+  if (!Number.isFinite(qty) || qty <= 0) return fail(res, 'quantity must be a positive number');
+  if (qty > 10000000) return fail(res, 'quantity is unreasonably large');
 
   try {
     const created = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
@@ -248,7 +257,7 @@ router.post('/', requireMinRole('staff'), idempotency, async (req, res) => {
     });
     return ok(res, created, 201);
   } catch (err) {
-    return fail(res, err.message);
+    return fail(res, err);
   }
 });
 
@@ -286,7 +295,7 @@ router.post('/:id/accept', requireMinRole('staff'), idempotency, async (req, res
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -334,7 +343,7 @@ router.post('/:id/reject', requireMinRole('staff'), idempotency, async (req, res
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -353,7 +362,7 @@ router.post('/:id/receive', requireMinRole('staff'), idempotency, async (req, re
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 
@@ -385,7 +394,7 @@ router.post('/:id/cancel', requireMinRole('staff'), idempotency, async (req, res
     });
     return ok(res, result);
   } catch (err) {
-    return fail(res, err.message, err.status || 400);
+    return fail(res, err, err.status || 400);
   }
 });
 

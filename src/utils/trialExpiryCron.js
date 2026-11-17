@@ -150,9 +150,62 @@ async function checkTrialExpiry() {
   }
 }
 
+// ── Multi-instance safety ────────────────────────────────────────────────────
+// Every app instance schedules this cron, so without coordination each one
+// emails every admin. Two layers:
+//   1. pg_try_advisory_lock on a dedicated pooled client — only one instance
+//      can be inside the job at a time; the others skip immediately.
+//   2. A per-day claim row in public.cron_job_runs (migrations/030) — an
+//      instance whose clock lags and acquires the lock AFTER the first one has
+//      finished still sees today's claim and skips, so reminders (which have
+//      no per-company "sent" marker) are never sent twice.
+// If the claim table hasn't been migrated yet, layer 1 still applies.
+const TRIAL_CRON_LOCK_KEY = 0x5354_4c59; // arbitrary constant ("STLY")
+const TRIAL_CRON_JOB = 'trial_expiry';
+
+async function runTrialExpiryOnce() {
+  const client = await pool.connect();
+  let locked = false;
+  try {
+    const { rows } = await client.query('select pg_try_advisory_lock($1) as locked', [TRIAL_CRON_LOCK_KEY]);
+    locked = rows[0].locked;
+    if (!locked) {
+      console.log('Trial expiry cron: another instance holds the lock — skipping.');
+      return;
+    }
+
+    try {
+      const { rowCount } = await client.query(
+        `insert into public.cron_job_runs (job_name, run_date, instance)
+         values ($1, current_date, $2)
+         on conflict (job_name, run_date) do nothing`,
+        [TRIAL_CRON_JOB, `${require('os').hostname()}:${process.pid}`]
+      );
+      if (rowCount === 0) {
+        console.log('Trial expiry cron: already ran today on another instance — skipping.');
+        return;
+      }
+    } catch (err) {
+      if (err.code !== '42P01') throw err; // 42P01 = cron_job_runs not migrated yet
+      console.warn('Trial expiry cron: public.cron_job_runs missing (run migrations/030) — relying on the advisory lock only.');
+    }
+
+    await checkTrialExpiry();
+
+    await client
+      .query('update public.cron_job_runs set finished_at = now() where job_name = $1 and run_date = current_date', [TRIAL_CRON_JOB])
+      .catch(() => {});
+  } catch (err) {
+    console.error('Trial expiry cron failed:', err.message);
+  } finally {
+    if (locked) await client.query('select pg_advisory_unlock($1)', [TRIAL_CRON_LOCK_KEY]).catch(() => {});
+    client.release();
+  }
+}
+
 function startTrialExpiryCron() {
-  cron.schedule('0 8 * * *', checkTrialExpiry);
+  cron.schedule('0 8 * * *', runTrialExpiryOnce);
   console.log('Trial expiry notification cron scheduled (daily at 8 AM).');
 }
 
-module.exports = { startTrialExpiryCron, checkTrialExpiry };
+module.exports = { startTrialExpiryCron, checkTrialExpiry, runTrialExpiryOnce };

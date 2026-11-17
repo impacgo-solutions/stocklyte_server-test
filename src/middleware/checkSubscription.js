@@ -7,10 +7,16 @@ const { fail } = require('../utils/response');
 // (or a subscription was cancelled) and nobody has flipped subscription_status back to
 // 'active'. Checked against the DB on every request rather than baked into the JWT, so
 // an expiry takes effect immediately instead of waiting out the access token's 12h
-// lifetime. Mount this after `authenticate` on tenant-facing routes only — super_admin
-// requests have no tenant_schema and skip straight through.
+// lifetime. Mount this after `authenticate` on tenant-facing routes only. It is also the
+// tenant-route gate for tokens with no tenant_schema (the platform super_admin): those
+// have no tenant data to act on, so they get a clear 403 here instead of failing deeper
+// in withTenant() with an "Invalid tenant schema name" error.
 module.exports = async function checkSubscription(req, res, next) {
-  if (!req.user?.tenant_schema) return next();
+  if (!req.user?.tenant_schema) {
+    return fail(res, req.user?.role === 'super_admin'
+      ? 'Super admin accounts cannot access company data. Sign in with a company account.'
+      : 'This account is not linked to a company', 403);
+  }
 
   try {
     const company = await getCompanySubscription(req.user.tenant_schema);

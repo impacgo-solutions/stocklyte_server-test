@@ -99,9 +99,10 @@ router.post('/', requireRole('admin', 'manager'), async (req, res) => {
   }
   try {
     const bin = await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
-      const { rows: rackRows } = await client.query('select location_id, is_active from racks where id = $1', [rack_id]);
-      const rack = rackRows[0];
-      if (!rack) throw Object.assign(new Error('Rack not found'), { status: 404 });
+      const rack = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(rack_id))
+        ? (await client.query('select location_id, is_active from racks where id = $1', [rack_id])).rows[0]
+        : null;
+      if (!rack) throw Object.assign(new Error('Rack not found'), { status: 400 });
       assertLocationAccess(req, rack.location_id);
       if (!rack.is_active) {
         throw Object.assign(new Error('Cannot add a bin to an inactive rack'), { status: 400 });
@@ -119,6 +120,15 @@ router.post('/', requireRole('admin', 'manager'), async (req, res) => {
     return fail(res, err.message, err.status || 400);
   }
 });
+
+// Optional field on PUT: undefined = leave unchanged; null / '' (after trim)
+// = clear to NULL; anything else = set. Returns [provided, value].
+function optionalText(v) {
+  if (v === undefined) return [false, null];
+  if (v === null) return [true, null];
+  const t = String(v).trim();
+  return [true, t === '' ? null : t];
+}
 
 router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
   const { code, name, is_active, capacity } = req.body;
@@ -142,17 +152,18 @@ router.put('/:id', requireRole('admin', 'manager'), async (req, res) => {
       const { rows } = await client.query(
         `update bins set
            code = coalesce($2, code),
-           name = coalesce($3, name),
+           name = case when $7 then $3 else name end,
            is_active = coalesce($4, is_active),
            capacity = case when $5 then $6 else capacity end
          where id = $1 returning *`,
         [
           req.params.id,
           code ?? null,
-          name ?? null,
+          optionalText(name)[1],
           is_active === undefined ? null : (is_active === true || is_active === 'true'),
           capacityProvided,
           capacityValue,
+          optionalText(name)[0],
         ]
       );
       return rows[0] || null;
@@ -172,12 +183,18 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
     await withTenant(req.user.tenant_schema, req.user.id, async (client) => {
       const { rows } = await client.query('select coalesce(sum(quantity), 0) as total from bin_stock where bin_id = $1', [req.params.id]);
       if (parseFloat(rows[0].total) > 0) {
-        throw Object.assign(new Error('This bin still has products assigned to it — unassign them before deleting'), { status: 400 });
+        throw Object.assign(new Error('This bin still has products assigned to it — unassign them before deleting'), { status: 409 });
       }
-      await client.query('delete from bins where id = $1', [req.params.id]);
+      const { rowCount } = await client.query('delete from bins where id = $1', [req.params.id]);
+      if (!rowCount) throw Object.assign(new Error('Bin not found'), { status: 404 });
     });
     return ok(res, { deleted: true });
   } catch (err) {
+    // 23503: guard_stock_row_delete (migrations/027) blocked a cascade that
+    // would have deleted bin_stock still holding units.
+    if (err.code === '23503') {
+      return fail(res, 'This bin still has products assigned to it — unassign them before deleting', 409);
+    }
     return fail(res, err.message, err.status || 400);
   }
 });
@@ -269,11 +286,21 @@ router.put('/:id/stock', requireMinRole('staff'), async (req, res) => {
         throw Object.assign(new Error('This bin is inactive'), { status: 400 });
       }
 
+      // Race fix: lock this product's rack allocation row (serialises bin
+      // allocations of the product within the rack) and then the bin row
+      // (serialises the bin-capacity check across products) before reading
+      // any totals.
       const { rows: rackStockRows } = await client.query(
-        'select quantity from rack_stock where product_id = $1 and rack_id = $2',
+        'select quantity from rack_stock where product_id = $1 and rack_id = $2 for update',
         [product_id, bin.rack_id]
       );
       const rackQty = parseFloat(rackStockRows[0]?.quantity || 0);
+
+      const { rows: lockedBin } = await client.query('select capacity, is_active from bins where id = $1 for update', [req.params.id]);
+      if (!lockedBin[0] || !lockedBin[0].is_active) {
+        throw Object.assign(new Error('This bin is inactive'), { status: 400 });
+      }
+      bin.capacity = lockedBin[0].capacity;
 
       const { rows: otherBinRows } = await client.query(
         `select coalesce(sum(bs.quantity), 0) as total
