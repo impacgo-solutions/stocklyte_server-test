@@ -16,6 +16,9 @@ const { sendSignupNotification, sendPasswordResetEmail } = require('../utils/not
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: process.env.NODE_ENV === 'production' ? 10 : 1000,
+  // Only FAILED logins count, so an office of staff signing in from one IP isn't
+  // blocked, while password guessing is still capped at 10 failures / 15 min.
+  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: 'Too many attempts, please try again later' }

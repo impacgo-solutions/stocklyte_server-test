@@ -48,9 +48,23 @@ app.use(compression());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
+// Count requests per signed-in user (verified access token) rather than per IP, so
+// many staff behind one office connection don't exhaust a shared allowance and lock
+// everyone out. Anonymous/invalid-token requests fall back to the client IP.
+const { verifyAccessToken } = require('./utils/jwt');
 app.use(rateLimit({
   windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000,
-  max: Number(process.env.RATE_LIMIT_MAX) || 100,
+  max: Number(process.env.RATE_LIMIT_MAX) || 3000,
+  keyGenerator: (req) => {
+    const h = req.headers.authorization || '';
+    if (h.startsWith('Bearer ')) {
+      try {
+        const p = verifyAccessToken(h.slice(7));
+        if (p && p.sub) return `u:${p.sub}`;
+      } catch (_) { /* invalid/expired token → IP */ }
+    }
+    return `ip:${req.ip}`;
+  },
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: 'Too many requests, please try again later' }
