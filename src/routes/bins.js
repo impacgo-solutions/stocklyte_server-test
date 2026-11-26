@@ -4,7 +4,8 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole, requireMinRole } = require('../middleware/roleCheck');
-const { ok, fail, paginate } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { scopeLocationId } = require('../utils/reportScope');
 
 router.use(authenticate, checkSubscription);
@@ -24,11 +25,10 @@ function assertLocationAccess(req, locationId) {
 // always confined to their own warehouse's racks regardless of what rack_id
 // they pass.
 router.get('/', async (req, res) => {
-  const { rack_id, q, status, page = 1, limit = 50 } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { rack_id, q, status } = req.query;
   try {
     const scopeLoc = scopeLocationId(req);
-    const { rows, count } = await withTenant(req.user.tenant_schema, async (client) => {
+    const page = await withTenant(req.user.tenant_schema, async (client) => {
       const conditions = [];
       const params = [];
 
@@ -43,10 +43,13 @@ router.get('/', async (req, res) => {
       }
 
       if (q) {
-        const safe = q.replace(/[%_]/g, '\\$&');
-        params.push(`%${safe}%`);
+        params.push(likePattern(q)); // shared escaping (% _ \ literal; repeated ?q= safe)
         conditions.push(`(b.code ILIKE $${params.length} OR b.name ILIKE $${params.length})`);
       }
+
+      // ?active=true — every active row, full or not (pickers). Unlike
+      // status=active, which additionally excludes full ones.
+      if (req.query.active === 'true') conditions.push(`b.is_active = true`);
 
       if (status === 'inactive') {
         conditions.push(`b.is_active = false`);
@@ -63,12 +66,9 @@ router.get('/', async (req, res) => {
         left join (select bin_id, sum(quantity) as total_qty, count(*)::int as product_count from bin_stock group by bin_id) bsum on bsum.bin_id = b.id
       `;
 
-      const { rows: countRows } = await client.query(`select count(*)::int as count from bins b ${joins} ${where}`, params);
-      const count = countRows[0].count;
-
-      const limitParams = [...params, Number(limit), offset];
-      const { rows } = await client.query(
-        `select b.*,
+      // Rack code, bin code, id order. ?cursor= / ?page= — see utils/keyset.js.
+      return keysetPage(client, {
+        baseSql: `select b.*, r.code as __sort_rcode,
                 jsonb_build_object('id', r.id, 'code', r.code, 'name', r.name, 'location_id', r.location_id) as racks,
                 l.name as location_name,
                 coalesce(bsum.total_qty, 0) as current_quantity,
@@ -78,14 +78,20 @@ router.get('/', async (req, res) => {
                      else 'active' end as status
          from bins b
          ${joins}
-         ${where}
-         order by r.code asc, b.code asc
-         limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
-      return { rows, count };
+         ${where}`,
+        params,
+        countSql: `select count(*)::int as count from bins b ${joins} ${where}`,
+        keys: [
+          { col: '__sort_rcode', dir: 'asc', type: 'text' },
+          { col: 'code', dir: 'asc', type: 'text' },
+          { col: 'id', dir: 'asc', type: 'uuid' },
+        ],
+        sortId: 'bins',
+        query: req.query,
+        sizes: PAGE_SIZES.hierarchy,
+      });
     });
-    return paginate(res, rows, count, page, limit);
+    return sendKeyset(res, page);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -202,8 +208,7 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
 // GET /bins/:id/stock?q=&page=&limit= — this bin's per-product
 // sub-allocation (the "bin → products" hierarchy view).
 router.get('/:id/stock', async (req, res) => {
-  const { q, page = 1, limit = 50 } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { q } = req.query;
   try {
     const scopeLoc = scopeLocationId(req);
     const result = await withTenant(req.user.tenant_schema, async (client) => {
@@ -221,36 +226,34 @@ router.get('/:id/stock', async (req, res) => {
       const params = [req.params.id];
       let where = 'where bs.bin_id = $1';
       if (q) {
-        const safe = q.replace(/[%_]/g, '\\$&');
-        params.push(`%${safe}%`);
+        params.push(likePattern(q)); // shared escaping (% _ \ literal; repeated ?q= safe)
         where += ` and (p.name ILIKE $${params.length} OR p.sku ILIKE $${params.length})`;
       }
 
-      const { rows: countRows } = await client.query(
-        `select count(*)::int as count from bin_stock bs join products p on p.id = bs.product_id ${where}`,
-        params
-      );
-      const count = countRows[0].count;
-
-      const limitParams = [...params, Number(limit), offset];
-      const { rows } = await client.query(
-        `select bs.*,
-                jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'unit', p.unit, 'image_url', p.image_url) as products
+      // Product name, product id order. ?cursor= / ?page= — see utils/keyset.js.
+      const page = await keysetPage(client, {
+        baseSql: `select bs.*,
+                jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'unit', p.unit, 'image_url', p.image_url) as products,
+                p.name as __sort_pname
          from bin_stock bs
          join products p on p.id = bs.product_id
-         ${where}
-         order by p.name asc
-         limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
+         ${where}`,
+        params,
+        countSql: `select count(*)::int as count from bin_stock bs join products p on p.id = bs.product_id ${where}`,
+        keys: [{ col: '__sort_pname', dir: 'asc', type: 'text' }, { col: 'product_id', dir: 'asc', type: 'uuid' }],
+        sortId: `bin_stock:${req.params.id}`,
+        query: req.query,
+        sizes: PAGE_SIZES.hierarchy,
+      });
 
-      return { bin, rows, count };
+      return { bin, page };
     });
     if (!result) return fail(res, 'Bin not found', 404);
     return ok(res, {
       bin: result.bin,
-      products: result.rows,
-      meta: { total: result.count, page: Number(page), limit: Number(limit), pages: Math.ceil(result.count / limit) },
+      products: result.page.rows,
+      meta: result.page.meta,
+      pagination: result.page.pagination,
     });
   } catch (err) {
     return fail(res, err.message, err.status || 404);

@@ -4,7 +4,10 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, wantsPagination } = require('../utils/response');
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
+const { listOrKeyset, sendListOrKeyset } = require('../utils/keyset');
 
 router.use(authenticate, checkSubscription);
 
@@ -21,14 +24,31 @@ const SELECT_JOINED = `
 router.get('/', async (req, res) => {
   const { source_cluster_id } = req.query;
   try {
-    const relationships = await withTenant(req.user.tenant_schema, async (client) => {
+    const load = () => withTenant(req.user.tenant_schema, async (client) => {
       const params = [];
       let where = '';
       if (source_cluster_id) { params.push(source_cluster_id); where = 'where cr.source_cluster_id = $1'; }
-      const { rows } = await client.query(`${SELECT_JOINED} ${where} order by sc.name, tc.name`, params);
-      return rows;
+      // Full list unless page/limit/cursor is sent (see utils/keyset.js).
+      const fromAt = SELECT_JOINED.search(/\bfrom cluster_relationships\b/);
+      return listOrKeyset(client, req.query, {
+        baseSql: `${SELECT_JOINED.slice(0, fromAt)}, sc.name as __sort_src, tc.name as __sort_tgt ${SELECT_JOINED.slice(fromAt)} ${where}`,
+        params,
+        countSql: `select count(*)::int as count from cluster_relationships cr ${where}`,
+        keys: [
+          { col: '__sort_src', dir: 'asc', type: 'text' },
+          { col: '__sort_tgt', dir: 'asc', type: 'text' },
+          { col: 'id', dir: 'asc', type: 'uuid' },
+        ],
+        sortId: 'cluster_relationships',
+        sizes: PAGE_SIZES.dropdown,
+      });
     });
-    return ok(res, relationships);
+    // Unpaged full list (what the app's dropdowns request) is cached in Redis
+    // per tenant; paged requests always read PostgreSQL. See utils/cache.js.
+    const result = wantsPagination(req.query)
+      ? await load()
+      : await cachedValue(req, res, { group: 'locations', resource: 'cluster_relationships.list', params: req.query, ttl: cache.TTL.locations }, load);
+    return sendListOrKeyset(res, result);
   } catch (err) {
     return fail(res, err.message);
   }

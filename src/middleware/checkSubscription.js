@@ -1,6 +1,6 @@
 'use strict';
 const { pool } = require('../utils/db');
-const { getCompanySubscription, isExpired, TRIAL_EXPIRED_MESSAGE } = require('../utils/subscription');
+const { getCompanySubscription, invalidateSubscription, isExpired, TRIAL_EXPIRED_MESSAGE } = require('../utils/subscription');
 const { fail } = require('../utils/response');
 
 // Blocks Company Admins and staff alike once their tenant's 15-day trial has lapsed
@@ -28,7 +28,7 @@ module.exports = async function checkSubscription(req, res, next) {
         pool.query(
           `update public.companies set subscription_status = 'expired' where schema_name = $1 and subscription_status = 'trialing'`,
           [req.user.tenant_schema]
-        ).catch(() => {});
+        ).then(() => invalidateSubscription(req.user.tenant_schema)).catch(() => {});
       }
       return fail(res, TRIAL_EXPIRED_MESSAGE, 402);
     }

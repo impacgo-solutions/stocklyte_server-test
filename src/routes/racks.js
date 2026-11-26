@@ -4,7 +4,8 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole, requireMinRole } = require('../middleware/roleCheck');
-const { ok, fail, paginate } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { scopeLocationId } = require('../utils/reportScope');
 
 router.use(authenticate, checkSubscription);
@@ -24,11 +25,10 @@ function assertLocationAccess(req, locationId) {
 // of what location_id/cluster_id they pass (mirrors reports.js's
 // buildCurrentStockFilters convention).
 router.get('/', async (req, res) => {
-  const { q, cluster_id, status, page = 1, limit = 50 } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { q, cluster_id, status } = req.query;
   try {
     const scopeLoc = scopeLocationId(req);
-    const { rows, count } = await withTenant(req.user.tenant_schema, async (client) => {
+    const page = await withTenant(req.user.tenant_schema, async (client) => {
       const conditions = [];
       const params = [];
 
@@ -44,10 +44,13 @@ router.get('/', async (req, res) => {
       }
 
       if (q) {
-        const safe = q.replace(/[%_]/g, '\\$&');
-        params.push(`%${safe}%`);
+        params.push(likePattern(q)); // shared escaping (% _ \ literal; repeated ?q= safe)
         conditions.push(`(r.code ILIKE $${params.length} OR r.name ILIKE $${params.length})`);
       }
+
+      // ?active=true — every active row, full or not (pickers). Unlike
+      // status=active, which additionally excludes full ones.
+      if (req.query.active === 'true') conditions.push(`r.is_active = true`);
 
       if (status === 'inactive') {
         conditions.push(`r.is_active = false`);
@@ -64,12 +67,9 @@ router.get('/', async (req, res) => {
         left join (select rack_id, sum(quantity) as total_qty, count(*)::int as product_count from rack_stock group by rack_id) rsum on rsum.rack_id = r.id
       `;
 
-      const { rows: countRows } = await client.query(`select count(*)::int as count from racks r ${joins} ${where}`, params);
-      const count = countRows[0].count;
-
-      const limitParams = [...params, Number(limit), offset];
-      const { rows } = await client.query(
-        `select r.*,
+      // Warehouse, code, id order. ?cursor= / ?page= — see utils/keyset.js.
+      return keysetPage(client, {
+        baseSql: `select r.*, l.name as __sort_lname,
                 jsonb_build_object('id', l.id, 'name', l.name, 'cluster_id', l.cluster_id) as locations,
                 cl.name as cluster_name,
                 coalesce(rsum.total_qty, 0) as current_quantity,
@@ -79,14 +79,20 @@ router.get('/', async (req, res) => {
                      else 'active' end as status
          from racks r
          ${joins}
-         ${where}
-         order by l.name asc, r.code asc
-         limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
-      return { rows, count };
+         ${where}`,
+        params,
+        countSql: `select count(*)::int as count from racks r ${joins} ${where}`,
+        keys: [
+          { col: '__sort_lname', dir: 'asc', type: 'text' },
+          { col: 'code', dir: 'asc', type: 'text' },
+          { col: 'id', dir: 'asc', type: 'uuid' },
+        ],
+        sortId: 'racks',
+        query: req.query,
+        sizes: PAGE_SIZES.hierarchy,
+      });
     });
-    return paginate(res, rows, count, page, limit);
+    return sendKeyset(res, page);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -199,8 +205,7 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
 // sub-allocation (the "rack → products" hierarchy view), each row enriched
 // with that product's location-level available/reserved/damaged quantities.
 router.get('/:id/stock', async (req, res) => {
-  const { q, page = 1, limit = 50 } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { q } = req.query;
   try {
     const scopeLoc = scopeLocationId(req);
     const result = await withTenant(req.user.tenant_schema, async (client) => {
@@ -218,39 +223,41 @@ router.get('/:id/stock', async (req, res) => {
       const params = [req.params.id];
       let where = 'where rs.rack_id = $1';
       if (q) {
-        const safe = q.replace(/[%_]/g, '\\$&');
-        params.push(`%${safe}%`);
+        params.push(likePattern(q)); // shared escaping (% _ \ literal; repeated ?q= safe)
         where += ` and (p.name ILIKE $${params.length} OR p.sku ILIKE $${params.length})`;
       }
 
-      const { rows: countRows } = await client.query(
-        `select count(*)::int as count from rack_stock rs join products p on p.id = rs.product_id ${where}`,
-        params
-      );
-      const count = countRows[0].count;
-
-      const locParam = params.length + 1;
-      const limitParams = [...params, rack.location_id, Number(limit), offset];
-      const { rows } = await client.query(
-        `select rs.*,
+      const countSql = `select count(*)::int as count from rack_stock rs join products p on p.id = rs.product_id ${where}`;
+      const countParams = [...params];
+      params.push(rack.location_id);
+      const locParam = params.length;
+      // Product name, product id order. ?cursor= / ?page= — see utils/keyset.js.
+      const page = await keysetPage(client, {
+        baseSql: `select rs.*,
                 jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'unit', p.unit, 'image_url', p.image_url) as products,
-                s.quantity as location_quantity, s.reserved_quantity, s.damaged_quantity, s.in_transit_quantity
+                s.quantity as location_quantity, s.reserved_quantity, s.damaged_quantity, s.in_transit_quantity,
+                p.name as __sort_pname
          from rack_stock rs
          join products p on p.id = rs.product_id
          left join stock s on s.product_id = rs.product_id and s.location_id = $${locParam}
-         ${where}
-         order by p.name asc
-         limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
+         ${where}`,
+        params,
+        countSql,
+        countParams,
+        keys: [{ col: '__sort_pname', dir: 'asc', type: 'text' }, { col: 'product_id', dir: 'asc', type: 'uuid' }],
+        sortId: `rack_stock:${req.params.id}`,
+        query: req.query,
+        sizes: PAGE_SIZES.hierarchy,
+      });
 
-      return { rack, rows, count };
+      return { rack, page };
     });
     if (!result) return fail(res, 'Rack not found', 404);
     return ok(res, {
       rack: result.rack,
-      products: result.rows,
-      meta: { total: result.count, page: Number(page), limit: Number(limit), pages: Math.ceil(result.count / limit) },
+      products: result.page.rows,
+      meta: result.page.meta,
+      pagination: result.page.pagination,
     });
   } catch (err) {
     return fail(res, err.message, err.status || 404);

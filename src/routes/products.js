@@ -6,9 +6,10 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole, requireMinRole } = require('../middleware/roleCheck');
-const { ok, fail, paginate, pageParams } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { scopeLocationId } = require('../utils/reportScope');
-const { stockLevel } = require('../utils/stockLevel');
+const { AVAILABLE_SQL, THRESHOLD_SQL } = require('../utils/stockLevel');
 const { normalizeBarcode, barcodeVariants } = require('../utils/barcode');
 
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
@@ -117,78 +118,83 @@ async function assertActiveCategory(client, categoryId) {
   }
 }
 
-// GET /products — search, filter, paginate
+// Supported orders for GET /products?sort=. `newest` (default) uses
+// products_created_id_idx, `name*` products_name_id_idx. `sku` is nullable
+// (NULL SKUs sort last); `name_desc` mixes directions (name desc, id asc).
+const PRODUCT_SORTS = {
+  newest: [{ col: 'created_at', dir: 'desc', type: 'timestamptz' }, { col: 'id', dir: 'desc', type: 'uuid' }],
+  name: [{ col: 'name', dir: 'asc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+  name_desc: [{ col: 'name', dir: 'desc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+  sku: [{ col: 'sku', dir: 'asc', type: 'text', nullable: true }, { col: 'id', dir: 'asc', type: 'uuid' }],
+};
+
+// GET /products — search, filter, paginate (?cursor= / ?page=, ?sort=)
 router.get('/', async (req, res) => {
-  const { search, category_id, low_stock, active = 'true' } = req.query;
-  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
+  // archived=true lists ONLY archived (is_active = false) products, so the
+  // app's "Archived" view can page server-side; active=false (legacy) still
+  // returns active + archived together.
+  const { search, category_id, low_stock, active = 'true', archived } = req.query;
+  // ?sort= is whitelisted; every sort ends in the unique id tie-breaker.
+  const sortName = PRODUCT_SORTS[req.query.sort] ? req.query.sort : 'newest';
   const scopeLoc = stockScope(req);
   // A manager/staff member's location_id filter is pinned to their own
   // warehouse — filtering by another warehouse would reveal which products
   // it carries. Their low-stock flag is evaluated on their warehouse only
   // (attachRelations already dropped every other warehouse's rows).
   const location_id = req.query.location_id ? (scopeLoc || req.query.location_id) : undefined;
-  // location_id and low_stock filters must be evaluated after joining stock data, so we
-  // fetch all matching products (no LIMIT) and paginate the filtered set in JS instead.
-  const needsStockFilter = Boolean(location_id) || low_stock === 'true';
+  // Every filter — including the stock-dependent location_id / low_stock ones —
+  // is evaluated in SQL (EXISTS sub-queries on the indexed stock table), so
+  // only ONE page of products is ever read, counted with the same WHERE.
 
   try {
-    const { rows, totalCount } = await withTenant(req.user.tenant_schema, async (client) => {
+    const result = await withTenant(req.user.tenant_schema, async (client) => {
       const conditions = [];
       const params = [];
-      if (active === 'true') {
-        conditions.push('is_active = true');
+      if (archived === 'true') {
+        conditions.push('p.is_active = false');
+      } else if (active === 'true') {
+        conditions.push('p.is_active = true');
       }
       if (search) {
-        const safe = search.replace(/[%_]/g, '\\$&');
-        params.push(`%${safe}%`);
-        conditions.push(`(name ILIKE $${params.length} OR sku ILIKE $${params.length} OR barcode ILIKE $${params.length})`);
+        params.push(likePattern(search));
+        conditions.push(`(p.name ILIKE $${params.length} OR p.sku ILIKE $${params.length} OR p.barcode ILIKE $${params.length})`);
       }
       if (category_id) {
         params.push(category_id);
-        conditions.push(`category_id = $${params.length}`);
+        conditions.push(`p.category_id = $${params.length}`);
+      }
+      if (location_id) {
+        // "Carried" at that warehouse = has a stock row there.
+        params.push(location_id);
+        conditions.push(`exists (select 1 from stock s where s.product_id = p.id and s.location_id = $${params.length})`);
+      }
+      if (low_stock === 'true') {
+        // Per-warehouse rule (same as the low-stock alerts, migrations/035 and
+        // utils/stockLevel.js): a product is low when ANY warehouse row in the
+        // caller's scope has available (quantity - reserved) <= threshold.
+        // Manager/staff: their own warehouse only; admin/viewer: every one.
+        // Only existing stock rows count ("carried" rule).
+        let scopeSql = '';
+        if (scopeLoc) { params.push(scopeLoc); scopeSql = ` and s.location_id = $${params.length}`; }
+        conditions.push(`exists (select 1 from stock s where s.product_id = p.id${scopeSql} and ${AVAILABLE_SQL} <= ${THRESHOLD_SQL})`);
       }
       const where = conditions.length ? `where ${conditions.join(' and ')}` : '';
 
-      const { rows: countRows } = await client.query(`select count(*)::int as count from products ${where}`, params);
-      const totalCount = countRows[0].count;
-
-      let query = `select * from products ${where} order by created_at desc`;
-      if (!needsStockFilter) {
-        params.push(limitN);
-        query += ` limit $${params.length}`;
-        params.push(offset);
-        query += ` offset $${params.length}`;
-      }
-      const { rows } = await client.query(query, params);
-      return { rows, totalCount };
+      // Cursor (keyset) pagination — see utils/keyset.js. ?page= still works.
+      const page = await keysetPage(client, {
+        baseSql: `select p.* from products p ${where}`,
+        params,
+        countSql: `select count(*)::int as count from products p ${where}`,
+        keys: PRODUCT_SORTS[sortName],
+        sortId: `products:${sortName}`,
+        query: req.query,
+        sizes: PAGE_SIZES.default,
+      });
+      page.rows = page.rows.length ? await attachRelations(client, page.rows, scopeLoc) : [];
+      return page;
     });
 
-    const enriched = await withTenant(req.user.tenant_schema, (client) => attachRelations(client, rows, scopeLoc));
-
-    let filtered = enriched;
-    if (location_id) {
-      filtered = filtered.filter((p) => p.stock.some((s) => s.location_id === location_id));
-    }
-    if (low_stock === 'true') {
-      // Per-warehouse rule (same as the low-stock alerts, migrations/035): a
-      // product is low when ANY warehouse row in the caller's scope has
-      // available (quantity - reserved) <= threshold. Manager/staff only have
-      // their own warehouse's row here, admin/viewer every warehouse's.
-      // "Carried" rule: only an existing stock row counts — a product with no
-      // row at a warehouse is not carried there and is never low/out there.
-      filtered = filtered.filter((p) => p.stock.some((s) => stockLevel(s, p.low_stock_threshold).stock_level !== 'in_stock'));
-    }
-
-    if (needsStockFilter) {
-      const filteredCount = filtered.length;
-      const pageNum = pageN;
-      const limitNum = limitN;
-      const start = (pageNum - 1) * limitNum;
-      filtered = filtered.slice(start, start + limitNum);
-      return paginate(res, filtered, filteredCount, pageN, limitN);
-    }
-
-    return paginate(res, filtered, totalCount, pageN, limitN);
+    return sendKeyset(res, result);
   } catch (err) {
     return fail(res, err);
   }
@@ -278,7 +284,7 @@ router.get('/:id/racks', async (req, res) => {
          left join clusters cl on cl.id = l.cluster_id
          left join stock s on s.product_id = rs.product_id and s.location_id = l.id
          ${where}
-         order by l.name asc, r.code asc`,
+         order by l.name asc, r.code asc, r.id asc`,
         params
       );
 

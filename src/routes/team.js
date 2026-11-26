@@ -6,7 +6,9 @@ const { pool, withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail, stripSensitive, stripSensitiveList } = require('../utils/response');
+const { ok, fail, stripSensitive, stripSensitiveList, PAGE_SIZES, likePattern, wantsPagination } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
+const { normalizeEmail, assertEmailAvailable, registerLogin } = require('../utils/userAccounts');
 
 // Lets a Company Admin create and list Employees inside their own tenant schema.
 // Not reachable by super_admin (no tenant_schema on that token) or by employees
@@ -58,12 +60,35 @@ async function assertValidReportsTo(client, { reportsTo, role, locationId, selfI
 }
 
 // GET /team
+// Full list unless page/limit is sent (employee-sized pages, see
+// utils/keyset.js); ?search= matches name / email, ?role= filters.
 router.get('/', async (req, res) => {
-  const members = await withTenant(req.user.tenant_schema, async (client) => {
-    const { rows } = await client.query('select * from admin_users order by created_at');
-    return rows;
+  const result = await withTenant(req.user.tenant_schema, async (client) => {
+    const conditions = [];
+    const params = [];
+    if (req.query.search) {
+      params.push(likePattern(req.query.search));
+      conditions.push(`(u.full_name ilike $${params.length} or u.email ilike $${params.length})`);
+    }
+    if (req.query.role) { params.push(req.query.role); conditions.push(`u.role = $${params.length}`); }
+    const from = `from admin_users u ${conditions.length ? `where ${conditions.join(' and ')}` : ''}`;
+    if (!wantsPagination(req.query)) {
+      const { rows } = await client.query(`select u.* ${from} order by u.created_at, u.id`, params);
+      return { rows, legacy: true };
+    }
+    // ?cursor= / ?page= — see utils/keyset.js.
+    return keysetPage(client, {
+      baseSql: `select u.* ${from}`,
+      params,
+      countSql: `select count(*)::int as count ${from}`,
+      keys: [{ col: 'created_at', dir: 'asc', type: 'timestamptz' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+      sortId: 'team',
+      query: req.query,
+      sizes: PAGE_SIZES.employees,
+    });
   });
-  return ok(res, stripSensitiveList(members));
+  if (result.legacy) return ok(res, stripSensitiveList(result.rows));
+  return sendKeyset(res, result, {}, stripSensitiveList);
 });
 
 // POST /team — creates an Employee (never another 'admin') in the caller's tenant schema.
@@ -80,11 +105,8 @@ router.post('/', async (req, res) => {
   if (!PHONE_RE.test(phone)) return fail(res, 'A valid phone number is required');
 
   try {
-    const { rows: dup } = await pool.query(
-      'select 1 from public.tenant_user_index where email = $1',
-      [email.trim().toLowerCase()]
-    );
-    if (dup.length > 0) return fail(res, 'An account with this email already exists.', 409);
+    const normalizedEmail = normalizeEmail(email);
+    await assertEmailAvailable(normalizedEmail);
 
     const userId = uuidv4();
     const passwordHash = await bcrypt.hash(password, 10);
@@ -112,15 +134,12 @@ router.post('/', async (req, res) => {
       const { rows } = await client.query(
         `insert into admin_users (id, email, full_name, phone, role, location_id, reports_to, password_hash)
          values ($1, $2, $3, $4, $5, $6, $7, $8) returning *`,
-        [userId, email.trim().toLowerCase(), fullName, phone, role, locationId || null, resolvedReportsTo, passwordHash]
+        [userId, normalizedEmail, fullName, phone, role, locationId || null, resolvedReportsTo, passwordHash]
       );
+      // Same transaction as the user row: both are saved, or neither is.
+      await registerLogin(client, { userId, schemaName: req.user.tenant_schema, email: normalizedEmail });
       return rows[0];
     });
-
-    await pool.query(
-      'insert into public.tenant_user_index (user_id, schema_name, email) values ($1, $2, $3)',
-      [userId, req.user.tenant_schema, email.trim().toLowerCase()]
-    );
 
     return ok(res, stripSensitive(employee), 201);
   } catch (err) {

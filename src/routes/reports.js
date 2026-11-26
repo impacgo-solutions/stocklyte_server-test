@@ -1,14 +1,18 @@
 'use strict';
 const router = require('express').Router();
 const { stringify } = require('csv-stringify/sync');
-const { withTenant } = require('../utils/db');
+const { withTenant, inOrder } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, wantsPagination, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { buildTransactionFilters } = require('./transactions');
 const { scopeLocationId } = require('../utils/reportScope');
 const { stockLevel, AVAILABLE_SQL, THRESHOLD_SQL } = require('../utils/stockLevel');
 const { resolveDateBounds } = require('../utils/dateRange');
+
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
 
 router.use(authenticate, checkSubscription);
 
@@ -29,32 +33,33 @@ router.get('/summary', async (req, res) => {
 
   try {
     const scopeLoc = scopeLocationId(req);
-    const summary = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const summary = await cachedValue(req, res, { group: 'inventory', resource: 'reports.summary', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.dashboard, lock: true }, () => withTenant(req.user.tenant_schema, async (client) => {
       const txLocWhere = scopeLoc ? 'and (t.from_location_id = $2 or t.to_location_id = $2)' : '';
       const txLocParams = scopeLoc ? [monthStart, scopeLoc] : [monthStart];
 
       const [
         { rows: totalProductsRows },
         { rows: stockRows },
-        { rows: lowRows },
         { rows: locationRows },
         { rows: recentTx },
         { rows: monthlyMovements },
-      ] = await Promise.all([
-        scopeLoc
+      ] = await inOrder(
+        () => (scopeLoc
           ? client.query(`select count(distinct p.id)::int as count from products p join stock s on s.product_id = p.id where p.is_active = true and s.location_id = $1`, [scopeLoc])
-          : client.query(`select count(*)::int as count from products where is_active = true`),
+          : client.query(`select count(*)::int as count from products where is_active = true`)),
         // Archived products are excluded everywhere here, matching total_products.
-        scopeLoc
-          ? client.query(`select s.quantity from stock s join products p on p.id = s.product_id where p.is_active = true and s.location_id = $1`, [scopeLoc])
-          : client.query(`select s.quantity from stock s join products p on p.id = s.product_id where p.is_active = true`),
-        scopeLoc
-          ? client.query(`select s.quantity, s.reserved_quantity, p.low_stock_threshold from stock s join products p on p.id = s.product_id where p.is_active = true and s.location_id = $1`, [scopeLoc])
-          : client.query(`select s.quantity, s.reserved_quantity, p.low_stock_threshold from stock s join products p on p.id = s.product_id where p.is_active = true`),
-        scopeLoc
+        // One pass over stock for both the total and the low/out count (same
+        // AVAILABLE / threshold rule as utils/stockLevel.js), aggregated in SQL.
+        () => client.query(`select coalesce(sum(s.quantity), 0)::float8 as total_stock,
+                             count(*) filter (where ${AVAILABLE_SQL} <= 0 or ${AVAILABLE_SQL} <= ${THRESHOLD_SQL})::int as low_count
+                      from stock s join products p on p.id = s.product_id
+                      where p.is_active = true ${scopeLoc ? 'and s.location_id = $1' : ''}`, scopeLoc ? [scopeLoc] : []),
+        () => (scopeLoc
           ? client.query(`select count(*)::int as count from locations where is_active = true and id = $1`, [scopeLoc])
-          : client.query(`select count(*)::int as count from locations where is_active = true`),
-        client.query(`
+          : client.query(`select count(*)::int as count from locations where is_active = true`)),
+        () => client.query(`
           select t.*,
             jsonb_build_object('name', p.name, 'sku', p.sku) as products,
             case when fl.id is null then null else jsonb_build_object('name', fl.name) end as from_location,
@@ -64,17 +69,19 @@ router.get('/summary', async (req, res) => {
           left join locations fl on fl.id = t.from_location_id
           left join locations tl on tl.id = t.to_location_id
           ${scopeLoc ? 'where t.from_location_id = $1 or t.to_location_id = $1' : ''}
-          order by t.created_at desc limit 10
+          order by t.created_at desc, t.id desc limit 10
         `, scopeLoc ? [scopeLoc] : []),
-        client.query(`select transaction_type, quantity from stock_transactions t where t.created_at >= $1 ${txLocWhere}`, txLocParams),
-      ]);
+        () => client.query(`select coalesce(sum(t.quantity) filter (where t.transaction_type = 'in'), 0)::float8 as stock_in,
+                             coalesce(sum(t.quantity) filter (where t.transaction_type = 'out'), 0)::float8 as stock_out
+                      from stock_transactions t where t.created_at >= $1 ${txLocWhere}`, txLocParams),
+      );
 
-      const totalStock = stockRows.reduce((s, r) => s + parseFloat(r.quantity || 0), 0);
+      const totalStock = stockRows[0].total_stock;
       // (product, warehouse) rows that are low or out — same per-warehouse
-      // AVAILABLE rule as the low-stock alerts (utils/stockLevel.js).
-      const lowStockCount = lowRows.filter((r) => stockLevel(r, r.low_stock_threshold).stock_level !== 'in_stock').length;
-      const stockInMonth = monthlyMovements.filter((t) => t.transaction_type === 'in').reduce((s, t) => s + parseFloat(t.quantity || 0), 0);
-      const stockOutMonth = monthlyMovements.filter((t) => t.transaction_type === 'out').reduce((s, t) => s + parseFloat(t.quantity || 0), 0);
+      // AVAILABLE rule as the low-stock alerts (utils/stockLevel.js), in SQL.
+      const lowStockCount = stockRows[0].low_count;
+      const stockInMonth = monthlyMovements[0].stock_in;
+      const stockOutMonth = monthlyMovements[0].stock_out;
 
       return {
         total_products: totalProductsRows[0].count,
@@ -85,7 +92,7 @@ router.get('/summary', async (req, res) => {
         stock_out_month: stockOutMonth,
         recent_transactions: recentTx,
       };
-    });
+    }));
     return ok(res, summary);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
@@ -97,7 +104,9 @@ router.get('/stock-movement', async (req, res) => {
   const { from_date, to_date, tz } = req.query;
   try {
     const scopeLoc = scopeLocationId(req);
-    const grouped = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const grouped = await cachedValue(req, res, { group: 'inventory', resource: 'reports.stock_movement', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.report }, () => withTenant(req.user.tenant_schema, async (client) => {
       const conditions = [];
       const params = [];
       // from_date/to_date are calendar days in the user's timezone (tz); the whole
@@ -107,8 +116,22 @@ router.get('/stock-movement', async (req, res) => {
       if (toExclusiveIso) { params.push(toExclusiveIso); conditions.push(`created_at < $${params.length}`); }
       if (scopeLoc) { params.push(scopeLoc); conditions.push(`(from_location_id = $${params.length} or to_location_id = $${params.length})`); }
       const where = conditions.length ? `where ${conditions.join(' and ')}` : '';
+      // Grouped by local day + type in SQL (OPTIMIZATION.txt) instead of
+      // shipping every transaction row to Node. Same local-day rule as
+      // toLocalDate (UTC instant + tz minutes) and the same transfer rule
+      // (explained below) applied as a filter.
+      params.push(Number(tz) || 0);
+      const tzParam = `$${params.length}`;
+      const transferRule = scopeLoc ? '' : `${where ? 'and' : 'where'} not (transaction_type = 'transfer' and from_location_id is null)`;
       const { rows: data } = await client.query(
-        `select created_at, transaction_type, quantity, from_location_id from stock_transactions ${where} order by created_at`,
+        `select to_char(d.day, 'YYYY-MM-DD') as day, d.transaction_type, d.quantity
+         from (
+           select date_trunc('day', (created_at at time zone 'UTC') + make_interval(secs => ${tzParam}::float8 * 60)) as day,
+                  transaction_type, coalesce(sum(quantity), 0)::float8 as quantity
+           from stock_transactions ${where} ${transferRule}
+           group by 1, 2
+         ) d
+         order by 1`,
         params
       );
 
@@ -124,8 +147,8 @@ router.get('/stock-movement', async (req, res) => {
         // with both. Organisation-wide, a transfer counts ONCE — its source
         // side (from_location_id set). When scoped to one warehouse, only the
         // legs touching that warehouse are selected, so each counts.
-        if (!scopeLoc && tx.transaction_type === 'transfer' && !tx.from_location_id) return;
-        const day = toLocalDate(tx.created_at, tz);
+        // (transfer rule applied in SQL above)
+        const day = tx.day;
         if (!grouped[day]) {
           grouped[day] = { date: day, in: 0, out: 0, transfer: 0, adjustment: 0, damage: 0, damage_restore: 0, damage_writeoff: 0 };
         }
@@ -133,7 +156,7 @@ router.get('/stock-movement', async (req, res) => {
         grouped[day][type] = (grouped[day][type] || 0) + parseFloat(tx.quantity || 0);
       });
       return Object.values(grouped);
-    });
+    }));
     return ok(res, grouped);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
@@ -144,19 +167,19 @@ router.get('/stock-movement', async (req, res) => {
 router.get('/by-location', async (req, res) => {
   try {
     const scopeLoc = scopeLocationId(req);
-    const result = await withTenant(req.user.tenant_schema, async (client) => {
-      const { rows: data } = await client.query(`
-        select s.quantity, l.id as location_id, l.name as location_name
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const result = await cachedValue(req, res, { group: 'inventory', resource: 'reports.by_location', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.report }, () => withTenant(req.user.tenant_schema, async (client) => {
+      // Aggregated in SQL (OPTIMIZATION.txt): one row per warehouse name instead
+      // of every stock row; grouping by name exactly as before.
+      const { rows } = await client.query(`
+        select coalesce(l.name, 'Unknown') as location, coalesce(sum(s.quantity), 0)::float8 as total_stock
         from stock s join locations l on l.id = s.location_id
         ${scopeLoc ? 'where s.location_id = $1' : ''}
+        group by 1
       `, scopeLoc ? [scopeLoc] : []);
-      const grouped = {};
-      data.forEach((s) => {
-        const loc = s.location_name || 'Unknown';
-        grouped[loc] = (grouped[loc] || 0) + parseFloat(s.quantity || 0);
-      });
-      return Object.entries(grouped).map(([location, total_stock]) => ({ location, total_stock }));
-    });
+      return rows;
+    }));
     return ok(res, result);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
@@ -169,33 +192,42 @@ router.get('/by-location', async (req, res) => {
 router.get('/by-category', async (req, res) => {
   try {
     const scopeLoc = scopeLocationId(req);
-    const result = await withTenant(req.user.tenant_schema, async (client) => {
-      const { rows: data } = await client.query(`
-        select p.id as product_id, c.name as category_name, c.color as category_color,
-               coalesce((select sum(s.quantity) from stock s where s.product_id = p.id ${scopeLoc ? 'and s.location_id = $1' : ''}), 0) as total_stock
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const result = await cachedValue(req, res, { group: 'inventory', resource: 'reports.by_category', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.report }, () => withTenant(req.user.tenant_schema, async (client) => {
+      // One grouped pass (OPTIMIZATION.txt): stock is summed per product once,
+      // instead of a correlated sum(stock) subquery executed for every product.
+      // Same rules: active products, grouped by category NAME, 'Uncategorized'
+      // for none; scoped users only see products stocked at their warehouse.
+      const { rows } = await client.query(`
+        with ps as (
+          select s.product_id, sum(s.quantity) as q
+          from stock s ${scopeLoc ? 'where s.location_id = $1' : ''}
+          group by s.product_id
+        )
+        select coalesce(c.name, 'Uncategorized') as category,
+               coalesce(min(c.color), '#14B8A6') as color,
+               coalesce(sum(ps.q), 0)::float8 as total_stock,
+               count(*)::int as product_count
         from products p
         left join categories c on c.id = p.category_id
+        ${scopeLoc ? 'join' : 'left join'} ps on ps.product_id = p.id
         where p.is_active = true
-        ${scopeLoc ? 'and exists (select 1 from stock ws where ws.product_id = p.id and ws.location_id = $1)' : ''}
+        group by 1
       `, scopeLoc ? [scopeLoc] : []);
-      const grouped = {};
-      data.forEach((p) => {
-        const cat = p.category_name || 'Uncategorized';
-        const color = p.category_color || '#14B8A6';
-        if (!grouped[cat]) grouped[cat] = { category: cat, color, total_stock: 0, product_count: 0 };
-        grouped[cat].total_stock += parseFloat(p.total_stock || 0);
-        grouped[cat].product_count++;
-      });
-      return Object.values(grouped);
-    });
+      return rows;
+    }));
     return ok(res, result);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
 });
 
-// GET /reports/expiry-alerts?days=90
+// GET /reports/expiry-alerts?days=90[&page=&limit=]
+// Ordered by expiry date in SQL; pagination is opt-in (?page=&limit=) — without
+// it the full alert list is returned as before.
 router.get('/expiry-alerts', async (req, res) => {
+  const paged = wantsPagination(req.query);
   const days = Math.min(Math.max(Number(req.query.days) || 90, 1), 365);
   const targetDate = new Date();
   targetDate.setDate(targetDate.getDate() + days);
@@ -214,14 +246,20 @@ router.get('/expiry-alerts', async (req, res) => {
       const params = [targetStr];
       let locWhere = '';
       if (scopeLoc) { params.push(scopeLoc); locWhere = `and t.to_location_id = $${params.length}`; }
-      const { rows: data } = await client.query(
+      const baseSql =
         `with receipts as (
            select t.id, t.product_id, t.to_location_id as loc, t.quantity, t.created_at
            from stock_transactions t
            where t.transaction_type in ('in', 'transfer') and t.to_location_id is not null and t.quantity > 0 ${locWhere}
+             -- FIFO is partitioned per (product, warehouse), so only products
+             -- that have an expiring lot need ranking at all.
+             and t.product_id in (
+               select e.product_id from stock_transactions e
+               where e.transaction_type = 'in' and e.expiry_date is not null and e.expiry_date <= $1
+             )
          ),
          ranked as (
-           select r.id, r.product_id, r.loc, r.quantity,
+           select r.id, r.created_at, r.product_id, r.loc, r.quantity,
                   coalesce(sum(r.quantity) over (
                     partition by r.product_id, r.loc
                     order by r.created_at desc, r.id desc
@@ -230,23 +268,41 @@ router.get('/expiry-alerts', async (req, res) => {
            from receipts r
          ),
          alloc as (
-           select rk.id,
+           select rk.id, rk.created_at,
                   greatest(0, least(rk.quantity, coalesce(s.quantity, 0) - rk.newer_qty)) as remaining_quantity
            from ranked rk
            left join stock s on s.product_id = rk.product_id and s.location_id = rk.loc
          )
+         -- Re-joined on the FULL primary key (id, created_at) — on the partitioned
+         -- table a lookup by id alone probed every partition per row; with
+         -- created_at each lookup goes to one partition's PK (OPTIMIZATION.txt).
+         -- Same rows, same columns, same order.
          select t.*,
                 a.remaining_quantity,
                 jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'image_url', p.image_url) as products,
                 case when l.id is null then null else jsonb_build_object('id', l.id, 'name', l.name) end as to_location
-         from stock_transactions t
-         join alloc a on a.id = t.id
+         from alloc a
+         join stock_transactions t on t.id = a.id and t.created_at = a.created_at
          join products p on p.id = t.product_id
          left join locations l on l.id = t.to_location_id
          where t.transaction_type = 'in' and t.expiry_date is not null and t.expiry_date <= $1
-           and a.remaining_quantity > 0`,
-        params
-      );
+           and a.remaining_quantity > 0`;
+      // Soonest expiry first, id as tie-breaker. ?cursor= / ?page= — see
+      // utils/keyset.js (no count: it would re-run the FIFO window query).
+      let page = null;
+      let data;
+      if (paged) {
+        page = await keysetPage(client, {
+          baseSql, params, count: false,
+          keys: [{ col: 'expiry_date', dir: 'asc', type: 'date' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+          sortId: 'expiry_alerts',
+          query: req.query,
+          sizes: PAGE_SIZES.reports,
+        });
+        data = page.rows;
+      } else {
+        ({ rows: data } = await client.query(`select * from (${baseSql}) b order by b.expiry_date asc, b.id asc`, params));
+      }
 
       const mapped = data.map((s) => {
         const diffMs = new Date(s.expiry_date) - new Date(todayStr);
@@ -264,10 +320,10 @@ router.get('/expiry-alerts', async (req, res) => {
           is_expired: days_until_expiry < 0,
         };
       });
-      mapped.sort((a, b) => new Date(a.expiry_date) - new Date(b.expiry_date));
-      return mapped;
+      return page ? { ...page, rows: mapped } : { rows: mapped };
     });
-    return ok(res, result);
+    if (!paged) return ok(res, result.rows);
+    return sendKeyset(res, result);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -341,39 +397,94 @@ function buildCurrentStockFilters(query, scopeLoc = null) {
   }
   if (category_id) { params.push(category_id); conditions.push(`p.category_id = $${params.length}`); }
   if (product_id) { params.push(product_id); conditions.push(`s.product_id = $${params.length}`); }
+  if (query.search) { params.push(likePattern(query.search)); conditions.push(`(p.name ilike $${params.length} or p.sku ilike $${params.length})`); }
   if (status === 'out_of_stock') conditions.push(`${AVAILABLE_SQL} <= 0`);
   else if (status === 'low_stock') conditions.push(`${AVAILABLE_SQL} > 0 and ${AVAILABLE_SQL} <= ${THRESHOLD_SQL}`);
   else if (status === 'in_stock') conditions.push(`${AVAILABLE_SQL} > ${THRESHOLD_SQL}`);
   return { where: conditions.length ? `where ${conditions.join(' and ')}` : '', params };
 }
 
-// GET /reports/current-stock?location_id=&cluster_id=&category_id=&product_id=&status=
+// GET /reports/current-stock?location_id=&cluster_id=&category_id=&product_id=&status=&search=
+// Pagination is opt-in (?page=&limit=). When paged, `meta.summary` carries the
+// status counts and per-warehouse quantity over the WHOLE filtered set (one
+// aggregate query), so the screen's stats/charts stay exact while only one
+// page of rows is transferred. Without page/limit the full list is returned
+// as before (older app builds).
 router.get('/current-stock', async (req, res) => {
+  const paged = wantsPagination(req.query);
   try {
     const scopeLoc = scopeLocationId(req);
-    const rows = await withTenant(req.user.tenant_schema, async (client) => {
+    const result = await withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildCurrentStockFilters(req.query, scopeLoc);
-      const { rows } = await client.query(
-        `select s.*,
+      const from = `from stock s
+         join products p on p.id = s.product_id
+         join locations l on l.id = s.location_id
+         left join categories c on c.id = p.category_id
+         left join clusters cl on cl.id = l.cluster_id
+         ${where}`;
+      const baseSql = `select s.*,
                 jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'unit', p.unit, 'low_stock_threshold', p.low_stock_threshold, 'image_url', p.image_url, 'category_id', p.category_id) as products,
                 c.name as category_name, c.color as category_color,
                 jsonb_build_object('id', l.id, 'name', l.name, 'cluster_id', l.cluster_id) as locations,
                 cl.name as cluster_name,
                 case when ${AVAILABLE_SQL} <= 0 then 'out_of_stock'
                      when ${AVAILABLE_SQL} <= ${THRESHOLD_SQL} then 'low_stock'
-                     else 'in_stock' end as stock_status
-         from stock s
-         join products p on p.id = s.product_id
-         join locations l on l.id = s.location_id
-         left join categories c on c.id = p.category_id
-         left join clusters cl on cl.id = l.cluster_id
-         ${where}
-         order by p.name asc, l.name asc`,
-        params
-      );
-      return rows;
+                     else 'in_stock' end as stock_status,
+                p.name as __sort_pname, l.name as __sort_lname
+         ${from}`;
+      if (!paged) {
+        const { rows } = await client.query(`select * from (${baseSql}) b order by b.__sort_pname, b.__sort_lname, b.id`, params);
+        return { rows: rows.map(({ __sort_pname, __sort_lname, ...r }) => r) };
+      }
+      // Product, warehouse, id order. ?cursor= / ?page= — see utils/keyset.js.
+      // ONE grouped pass (OPTIMIZATION.txt) gives the page total, the status
+      // counts and the per-warehouse quantities (was 3 passes: count(*),
+      // status counts, per-warehouse sums). Exact: integer counts are summed,
+      // total quantity is a numeric window sum.
+      let byWh = null;
+      const aggregate = async () => {
+        const { rows } = await client.query(
+          `select l.id as location_id, l.name as location_name, coalesce(sum(s.quantity), 0) as quantity,
+                  count(*)::int as n,
+                  count(*) filter (where ${AVAILABLE_SQL} <= 0)::int as n_out,
+                  count(*) filter (where ${AVAILABLE_SQL} > 0 and ${AVAILABLE_SQL} <= ${THRESHOLD_SQL})::int as n_low,
+                  count(*) filter (where ${AVAILABLE_SQL} > ${THRESHOLD_SQL})::int as n_in,
+                  coalesce(sum(sum(s.quantity)) over (), 0) as total_quantity
+           ${from}
+           group by l.id, l.name
+           order by 3 desc`,
+          params
+        );
+        byWh = rows;
+        return rows.reduce((a, r) => a + r.n, 0);
+      };
+      const page = await keysetPage(client, {
+        baseSql, params,
+        countWith: aggregate,
+        keys: [
+          { col: '__sort_pname', dir: 'asc', type: 'text' },
+          { col: '__sort_lname', dir: 'asc', type: 'text' },
+          { col: 'id', dir: 'asc', type: 'uuid' },
+        ],
+        sortId: 'current_stock',
+        query: req.query,
+        sizes: PAGE_SIZES.reports,
+      });
+      if (page.firstPage) {
+        const sum = (k) => byWh.reduce((a, r) => a + r[k], 0);
+        page.meta.summary = {
+          total_records: sum('n'),
+          in_stock: sum('n_in'),
+          low_stock: sum('n_low'),
+          out_of_stock: sum('n_out'),
+          total_quantity: byWh.length ? byWh[0].total_quantity : 0,
+          by_warehouse: byWh.map((r) => ({ location_id: r.location_id, location_name: r.location_name, quantity: r.quantity })),
+        };
+      }
+      return page;
     });
-    return ok(res, rows);
+    if (!paged) return ok(res, result.rows);
+    return sendKeyset(res, result);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -436,7 +547,9 @@ router.get('/product/:id', async (req, res) => {
 
     let fromDate = null;
     if (period !== 'all') {
-      const days = parseInt(period) || 30;
+      // Clamped (PERFORMANCE.txt audit): an unbounded value built one timeline
+      // bucket per day (period=100000 → 100k objects). The app sends 7d…365d / all.
+      const days = Math.min(3650, Math.max(1, parseInt(period, 10) || 30));
       const from = new Date();
       from.setDate(from.getDate() - days);
       fromDate = from.toISOString().split('T')[0];
@@ -583,6 +696,7 @@ function productSearchLike(raw) {
 // as location-scoped balance updates rather than naive sums — this keeps
 // opening + stock_in - stock_out === closing true even when adjustments occur mid-range.
 router.get('/inventory-movement', async (req, res) => {
+  const paged = wantsPagination(req.query);
   try {
     const { from_date, to_date, product_id, tz } = req.query;
     if (!from_date || !to_date) return fail(res, 'from_date and to_date are required', 400);
@@ -601,8 +715,25 @@ router.get('/inventory-movement', async (req, res) => {
       let where = 'where is_active = true';
       if (product_id) { params.push(product_id); where += ` and id = $${params.length}`; }
       if (searchLike) { params.push(searchLike); where += ` and (name ilike $${params.length} or sku ilike $${params.length})`; }
-      const { rows: products } = await client.query(`select id, sku, name, unit from products ${where} order by name`, params);
-      if (!products.length) return { from_date, to_date, rows: [] };
+      // Opt-in pagination over PRODUCTS (?cursor= / ?page=, name then id):
+      // only that page's products' ledgers are read and replayed.
+      let page = null;
+      let products;
+      if (paged) {
+        page = await keysetPage(client, {
+          baseSql: `select id, sku, name, unit from products ${where}`,
+          params,
+          countSql: `select count(*)::int as count from products ${where}`,
+          keys: [{ col: 'name', dir: 'asc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+          sortId: 'inventory_movement',
+          query: req.query,
+          sizes: PAGE_SIZES.reports,
+        });
+        products = page.rows;
+      } else {
+        ({ rows: products } = await client.query(`select id, sku, name, unit from products ${where} order by name, id`, params));
+      }
+      if (!products.length) return { from_date, to_date, rows: [], page };
 
       const productIds = products.map((p) => p.id);
 
@@ -614,16 +745,18 @@ router.get('/inventory-movement', async (req, res) => {
       let stockWhere = 'where product_id = any($1)';
       if (scopeLoc) { stockParams.push(scopeLoc); stockWhere += ` and location_id = $${stockParams.length}`; }
 
-      const [{ rows: transactions }, { rows: stockRows }] = await Promise.all([
-        client.query(
+      const [{ rows: transactions }, { rows: stockRows }] = await inOrder(
+        () => client.query(
+          // id breaks timestamp ties: an 'adjustment' sets an absolute balance,
+          // so replay order must be deterministic.
           `select product_id, from_location_id, to_location_id, transaction_type, quantity, created_at
            from stock_transactions
            ${txWhere}
-           order by created_at asc`,
+           order by created_at asc, id asc`,
           txParams
         ),
-        client.query(`select product_id, quantity from stock ${stockWhere}`, stockParams),
-      ]);
+        () => client.query(`select product_id, quantity from stock ${stockWhere}`, stockParams),
+      );
 
       const txByProduct = new Map();
       for (const tx of transactions) {
@@ -708,10 +841,12 @@ router.get('/inventory-movement', async (req, res) => {
         };
       });
 
-      return { from_date, to_date, rows };
+      return { from_date, to_date, rows, page };
     });
 
-    return ok(res, result);
+    const { page, ...body } = result;
+    if (paged) return res.status(200).json({ success: true, data: body, meta: page.meta, pagination: page.pagination });
+    return ok(res, body);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -738,7 +873,9 @@ router.get('/inventory-movement/summary', async (req, res) => {
     const scopeLoc = scopeLocationId(req); // manager/staff forced to own warehouse
     const effectiveLoc = scopeLoc || location_id || null;
 
-    const data = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const data = await cachedValue(req, res, { group: 'inventory', resource: 'reports.inventory_movement_summary', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.report, lock: true }, () => withTenant(req.user.tenant_schema, async (client) => {
       const params = [fromIso, toExclusiveIso];
       // Archived products are excluded, matching the per-product rows.
       let txFilter = 'created_at >= $1 and created_at < $2 and product_id in (select id from products where is_active = true)';
@@ -751,25 +888,21 @@ router.get('/inventory-movement/summary', async (req, res) => {
       }
 
       const { rows: mv } = await client.query(
-        `with tx as (
-           select product_id, from_location_id, to_location_id, transaction_type, quantity
-           from stock_transactions
-           where ${txFilter}
-         ),
-         mv as (
-           select to_location_id   as loc, product_id, 'stock_in'     as cat, quantity as qty from tx where transaction_type = 'in'       and to_location_id   is not null
-           union all
-           select from_location_id as loc, product_id, 'stock_out'    as cat, quantity as qty from tx where transaction_type = 'out'      and from_location_id is not null
-           union all
-           select from_location_id as loc, product_id, 'transfer_out' as cat, quantity as qty from tx where transaction_type = 'transfer' and from_location_id is not null
-           union all
-           select to_location_id   as loc, product_id, 'transfer_in'  as cat, quantity as qty from tx where transaction_type = 'transfer' and to_location_id   is not null
-           union all
-           select coalesce(from_location_id, to_location_id) as loc, product_id, 'damaged' as cat, quantity as qty from tx where transaction_type = 'damage'
-         )
-         select loc, product_id, cat, sum(qty)::float8 as qty
-         from mv
-         group by loc, product_id, cat`,
+        // One scan + LATERAL unpivot (OPTIMIZATION.txt) instead of a materialized
+        // CTE read five times by a UNION ALL. Same categories, same location per
+        // category, same rows (a two-sided transfer yields transfer_out AND
+        // transfer_in).
+        `select v.loc, t.product_id, v.cat, sum(t.quantity)::float8 as qty
+         from stock_transactions t
+         cross join lateral (values
+           ('stock_in',     t.transaction_type = 'in'       and t.to_location_id   is not null, t.to_location_id),
+           ('stock_out',    t.transaction_type = 'out'      and t.from_location_id is not null, t.from_location_id),
+           ('transfer_out', t.transaction_type = 'transfer' and t.from_location_id is not null, t.from_location_id),
+           ('transfer_in',  t.transaction_type = 'transfer' and t.to_location_id   is not null, t.to_location_id),
+           ('damaged',      t.transaction_type = 'damage', coalesce(t.from_location_id, t.to_location_id))
+         ) v(cat, ok, loc)
+         where ${txFilter} and v.ok
+         group by v.loc, t.product_id, v.cat`,
         params
       );
 
@@ -837,7 +970,7 @@ router.get('/inventory-movement/summary', async (req, res) => {
       }
 
       return { group_by: groupBy, from_date, to_date, totals, rows };
-    });
+    }));
 
     return ok(res, data);
   } catch (err) {
@@ -846,3 +979,4 @@ router.get('/inventory-movement/summary', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.buildCurrentStockFilters = buildCurrentStockFilters; // reused by background exports (src/exports)

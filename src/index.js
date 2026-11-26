@@ -24,6 +24,8 @@ const { startTrialExpiryCron } = require('./utils/trialExpiryCron');
 
 const app = express();
 const logger = pino({ level: process.env.NODE_ENV === 'production' ? 'info' : 'debug' });
+const metrics = require('./utils/metrics');
+metrics.setLogger(logger);
 
 // Deployed behind a reverse proxy/load balancer (Render, Railway, Heroku, nginx, etc.),
 // Express otherwise sees the proxy's IP for every request — breaking per-client rate
@@ -38,6 +40,9 @@ app.set('trust proxy', Number(process.env.TRUST_PROXY) || 1);
 // blocked by the browser itself. CORS_ORIGIN is a comma-separated allowlist so multiple
 // local dev ports / deployed frontend domains can be configured without a code change.
 const corsOrigins = (process.env.CORS_ORIGIN || '').split(',').map((o) => o.trim()).filter(Boolean);
+// Performance monitoring first, so its timing covers every middleware (utils/metrics.js).
+app.use(metrics.middleware);
+
 app.use(cors({
   origin: corsOrigins.length > 0 ? corsOrigins : true,
   credentials: true,
@@ -82,26 +87,37 @@ app.use((req, _res, next) => {
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
 
 // ── API Routes ─────────────────────────────────────────────
+// invalidateOnWrite(groups): a successful write in that router bumps the
+// tenant's Redis cache groups (see utils/cache.js). Redis is optional.
+const { invalidateOnWrite } = require('./middleware/cache');
 const V1 = '/api/v1';
 app.use(`${V1}/auth`, require('./routes/auth'));
 app.use(`${V1}/admin`, require('./routes/admin'));
 app.use(`${V1}/team`, require('./routes/team'));
-app.use(`${V1}/locations`, require('./routes/locations'));
-app.use(`${V1}/clusters`, require('./routes/clusters'));
-app.use(`${V1}/cluster-relationships`, require('./routes/clusterRelationships'));
+app.use(`${V1}/locations`, invalidateOnWrite(['locations', 'inventory']), require('./routes/locations'));
+app.use(`${V1}/clusters`, invalidateOnWrite(['locations', 'inventory']), require('./routes/clusters'));
+app.use(`${V1}/cluster-relationships`, invalidateOnWrite(['locations']), require('./routes/clusterRelationships'));
 app.use(`${V1}/racks`, require('./routes/racks'));
 app.use(`${V1}/bins`, require('./routes/bins'));
 app.use(`${V1}/routing-rules`, require('./routes/routingRules'));
-app.use(`${V1}/product-requests`, require('./routes/productRequests'));
-app.use(`${V1}/categories`, require('./routes/categories'));
-app.use(`${V1}/products`, require('./routes/products'));
-app.use(`${V1}/stock`, require('./routes/stock'));
-app.use(`${V1}/transfers`, require('./routes/transfers'));
+app.use(`${V1}/product-requests`, invalidateOnWrite(['inventory']), require('./routes/productRequests'));
+app.use(`${V1}/categories`, invalidateOnWrite(['catalog', 'inventory']), require('./routes/categories'));
+app.use(`${V1}/products`, invalidateOnWrite(['inventory']), require('./routes/products'));
+app.use(`${V1}/stock`, invalidateOnWrite(['inventory']), require('./routes/stock'));
+app.use(`${V1}/transfers`, invalidateOnWrite(['inventory']), require('./routes/transfers'));
 app.use(`${V1}/transactions`, require('./routes/transactions'));
 app.use(`${V1}/reports`, require('./routes/reports'));
 app.use(`${V1}/predictions`, require('./routes/predictions'));
 app.use(`${V1}/audit`, require('./routes/audit'));
 app.use(`${V1}/notifications`, require('./routes/notifications'));
+app.use(`${V1}/exports`, require('./routes/exports'));
+
+// Background export worker: normally its own process (`npm run worker`).
+// EXPORT_WORKER_INPROCESS=true also runs it inside this API process — handy
+// for single-box deployments / local dev, never required.
+if (process.env.EXPORT_WORKER_INPROCESS === 'true') {
+  require('./exports/worker').startWorker();
+}
 
 // ── 404 Handler ────────────────────────────────────────────
 app.use((_req, res) => res.status(404).json({ success: false, error: 'Route not found' }));
@@ -119,6 +135,7 @@ app.use((err, _req, res, next) => {
 // ── Start ──────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 const server = app.listen(PORT, () => logger.info(`Vaultiq API running on port ${PORT}`));
+metrics.startPeriodicLog();
 // DISABLE_TRIAL_CRON lets a local instance pointed at the real database skip the daily
 // reminder/expiry email job, so it doesn't fire duplicate customer emails alongside
 // whatever production instance already runs this cron. Unset in every real deployment.
@@ -126,6 +143,11 @@ if (process.env.DISABLE_TRIAL_CRON === 'true') {
   logger.warn('DISABLE_TRIAL_CRON set — skipping trial expiry cron on this instance.');
 } else {
   startTrialExpiryCron();
+}
+// Partitioned stock_transactions upkeep (docs/PARTITIONING.md). Idempotent and
+// lock-guarded, so it is safe on every instance; DISABLE_PARTITION_CRON=true skips it.
+if (process.env.DISABLE_PARTITION_CRON !== 'true') {
+  require('./utils/partitionMaintenanceCron').startPartitionMaintenanceCron(logger);
 }
 
 // ── Fail loudly, exit cleanly ────────────────────────────────
@@ -148,7 +170,7 @@ process.on('uncaughtException', (err) => {
 function shutdown(signal) {
   logger.info(`${signal} received, shutting down gracefully`);
   server.close(() => {
-    pool.end().finally(() => process.exit(0));
+    Promise.allSettled([pool.end(), require('./utils/cache').close()]).finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(1), 10_000).unref();
 }

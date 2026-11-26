@@ -1,4 +1,5 @@
 'use strict';
+const { invalidateSubscription } = require('./subscription');
 const cron = require('node-cron');
 const { pool, withTenant } = require('./db');
 const { mailTransporter } = require('./notifyEmail');
@@ -137,6 +138,7 @@ async function checkTrialExpiry() {
          where id = $1`,
         [company.id]
       );
+      await invalidateSubscription(company.schema_name);
       console.log(`Expiry notice sent for ${company.schema_name}`);
     }
 

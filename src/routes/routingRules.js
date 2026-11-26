@@ -4,7 +4,8 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES } = require('../utils/response');
+const { listOrKeyset, sendListOrKeyset } = require('../utils/keyset');
 
 // Tenant-configurable escalation priority (per source location). Admin-only —
 // this is the "who do we ask next when they reject" business policy.
@@ -14,24 +15,31 @@ router.use(authenticate, checkSubscription, requireRole('admin'));
 router.get('/', async (req, res) => {
   const { source_location_id } = req.query;
   try {
-    const rules = await withTenant(req.user.tenant_schema, async (client) => {
+    const result = await withTenant(req.user.tenant_schema, async (client) => {
       const params = [];
       let where = '';
       if (source_location_id) { params.push(source_location_id); where = 'where rr.source_location_id = $1'; }
-      const { rows } = await client.query(
-        `select rr.*,
+      // Full list unless page/limit/cursor is sent (see utils/keyset.js).
+      return listOrKeyset(client, req.query, {
+        baseSql: `select rr.*,
                 jsonb_build_object('id', sl.id, 'name', sl.name, 'address', sl.address, 'latitude', sl.latitude, 'longitude', sl.longitude) as source_location,
                 jsonb_build_object('id', tl.id, 'name', tl.name, 'address', tl.address, 'latitude', tl.latitude, 'longitude', tl.longitude) as target_location
          from location_routing_rules rr
          join locations sl on sl.id = rr.source_location_id
          join locations tl on tl.id = rr.target_location_id
-         ${where}
-         order by rr.source_location_id, rr.priority`,
-        params
-      );
-      return rows;
+         ${where}`,
+        params,
+        countSql: `select count(*)::int as count from location_routing_rules rr ${where}`,
+        keys: [
+          { col: 'source_location_id', dir: 'asc', type: 'uuid' },
+          { col: 'priority', dir: 'asc', type: 'int' },
+          { col: 'id', dir: 'asc', type: 'uuid' },
+        ],
+        sortId: 'routing_rules',
+        sizes: PAGE_SIZES.dropdown,
+      });
     });
-    return ok(res, rules);
+    return sendListOrKeyset(res, result);
   } catch (err) {
     return fail(res, err);
   }

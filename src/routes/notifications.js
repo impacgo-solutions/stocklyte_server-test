@@ -3,16 +3,21 @@ const router = require('express').Router();
 const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, wantsPagination } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 
 router.use(authenticate, checkSubscription);
 
 // GET /notifications
+// Legacy (no page/limit): the newest 50, as before. With ?page=&limit= (and
+// optional ?unread=true) it pages through the caller's whole inbox, and
+// meta.unread is the exact unread count (not just within the loaded page).
 router.get('/', async (req, res) => {
+  const paged = wantsPagination(req.query);
   try {
-    const notifications = await withTenant(req.user.tenant_schema, async (client) => {
-      const { rows } = await client.query(
-        `select n.*,
+    const result = await withTenant(req.user.tenant_schema, async (client) => {
+      const where = `where n.user_id = $1${req.query.unread === 'true' ? ' and n.is_read = false' : ''}`;
+      const baseSql = `select n.*,
                 case when p.id is null then null
                   else jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'image_url', p.image_url)
                 end as products,
@@ -30,14 +35,33 @@ router.get('/', async (req, res) => {
          left join products p on p.id = n.related_product_id
          left join product_requests pr on pr.id = n.related_request_id
          left join locations lo on lo.id = n.related_location_id
-         where n.user_id = $1
-         order by n.created_at desc
-         limit 50`,
-        [req.user.id]
-      );
-      return rows;
+         ${where}`;
+      if (!paged) {
+        // Legacy (older app builds): the newest 50, unchanged.
+        const { rows } = await client.query(`${baseSql} order by n.created_at desc, n.id desc limit 50`, [req.user.id]);
+        return { rows };
+      }
+      // ?cursor= / ?page= — see utils/keyset.js. The exact unread count is
+      // returned with the first page only (the badge reads it from there).
+      const page = await keysetPage(client, {
+        baseSql,
+        params: [req.user.id],
+        countSql: `select count(*)::int as count from notifications n ${where}`,
+        keys: [{ col: 'created_at', dir: 'desc', type: 'timestamptz' }, { col: 'id', dir: 'desc', type: 'uuid' }],
+        sortId: `notifications:${req.query.unread === 'true' ? 'unread' : 'all'}`,
+        query: req.query,
+        sizes: PAGE_SIZES.default,
+      });
+      if (page.firstPage) {
+        const { rows: u } = await client.query(
+          'select count(*)::int as unread from notifications where user_id = $1 and is_read = false', [req.user.id]
+        );
+        page.meta.unread = u[0].unread;
+      }
+      return page;
     });
-    return ok(res, notifications);
+    if (!paged) return ok(res, result.rows);
+    return sendKeyset(res, result);
   } catch (err) {
     return fail(res, err);
   }

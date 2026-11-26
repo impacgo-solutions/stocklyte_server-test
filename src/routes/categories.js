@@ -4,17 +4,38 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern, wantsPagination } = require('../utils/response');
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
+const { listOrKeyset, sendListOrKeyset } = require('../utils/keyset');
 
 router.use(authenticate, checkSubscription);
 
+// GET /categories[?search=&active=true&page=&limit=] — full list unless
+// page/limit/cursor is sent (cursor pagination, see utils/keyset.js).
 router.get('/', async (req, res) => {
   try {
-    const categories = await withTenant(req.user.tenant_schema, async (client) => {
-      const { rows } = await client.query('select * from categories order by name');
-      return rows;
+    const load = () => withTenant(req.user.tenant_schema, async (client) => {
+      const conditions = [];
+      const params = [];
+      if (req.query.search) { params.push(likePattern(req.query.search)); conditions.push(`c.name ilike $${params.length}`); }
+      if (req.query.active === 'true') conditions.push('c.is_active = true');
+      const from = `from categories c ${conditions.length ? `where ${conditions.join(' and ')}` : ''}`;
+      return listOrKeyset(client, req.query, {
+        baseSql: `select c.* ${from}`,
+        params,
+        countSql: `select count(*)::int as count ${from}`,
+        keys: [{ col: 'name', dir: 'asc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+        sortId: 'categories',
+        sizes: PAGE_SIZES.dropdown,
+      });
     });
-    return ok(res, categories);
+    // Unpaged full list (what the app's dropdowns request) is cached in Redis
+    // per tenant; paged requests always read PostgreSQL. See utils/cache.js.
+    const result = wantsPagination(req.query)
+      ? await load()
+      : await cachedValue(req, res, { group: 'catalog', resource: 'categories.list', params: req.query, ttl: cache.TTL.catalog }, load);
+    return sendListOrKeyset(res, result);
   } catch (err) {
     return fail(res, err.message);
   }

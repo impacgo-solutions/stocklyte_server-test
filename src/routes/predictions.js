@@ -4,8 +4,12 @@ const { stringify } = require('csv-stringify/sync');
 const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
-const { ok, fail, paginate, pageParams } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { scopeLocationId } = require('../utils/reportScope');
+
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
 
 router.use(authenticate, checkSubscription);
 
@@ -41,11 +45,16 @@ function deriveMetrics({ currentStock, totalOutQty, recentHalfQty, olderHalfQty,
   const daysUntilStockout = recentAvgDaily > 0 ? currentStock / recentAvgDaily : null;
   const recommendedReorderQty = Math.max(0, predictedDemand + reorderLevel - currentStock);
 
+  // Same thresholds as before (days of cover = currentStock / recentAvgDaily
+  // = currentStock * halfDays / recentHalfQty), compared by cross-multiplying
+  // instead of dividing, so exact boundaries (e.g. exactly 7 or 90 days) land
+  // in the same bucket as the SQL twin riskSql() used by GET /products.
+  const cover = currentStock * halfDays;
   let risk;
   if (totalOutQty <= 0) risk = 'no_movement';
-  else if (daysUntilStockout !== null && daysUntilStockout <= 7) risk = 'stockout_critical';
-  else if (daysUntilStockout !== null && daysUntilStockout <= 14) risk = 'stockout_high';
-  else if (recentAvgDaily > 0 && currentStock / recentAvgDaily > horizonDays * 3) risk = 'overstock';
+  else if (recentHalfQty > 0 && cover <= 7 * recentHalfQty) risk = 'stockout_critical';
+  else if (recentHalfQty > 0 && cover <= 14 * recentHalfQty) risk = 'stockout_high';
+  else if (recentHalfQty > 0 && cover > horizonDays * 3 * recentHalfQty) risk = 'overstock';
   else risk = 'normal';
 
   return {
@@ -92,58 +101,94 @@ function rowToPrediction(row, horizonDays, lookbackDays) {
 // sums (current stock + recent/older/total 'out' quantity) needed to derive
 // every prediction metric. Reused by /products, /summary and /export/csv so
 // results always agree with each other.
-async function fetchBaseRows(client, { locationId, categoryId, productId, q }, lookbackDays) {
+function baseQuery({ locationId, categoryId, productId, q }, lookbackDays) {
   const params = [lookbackDays];
   const conditions = ['p.is_active = true'];
   if (locationId) { params.push(locationId); conditions.push(`s.location_id = $${params.length}`); }
   if (categoryId) { params.push(categoryId); conditions.push(`p.category_id = $${params.length}`); }
   if (productId) { params.push(productId); conditions.push(`p.id = $${params.length}`); }
   if (q) {
-    const safe = q.replace(/[%_]/g, '\\$&');
-    params.push(`%${safe}%`);
+    params.push(likePattern(q)); // shared escaping (% _ \ literal; repeated ?q= safe)
     conditions.push(`(p.name ILIKE $${params.length} OR p.sku ILIKE $${params.length})`);
   }
   const where = `where ${conditions.join(' and ')}`;
 
-  const { rows } = await client.query(
-    `with out_tx as (
-       select product_id, from_location_id as location_id, quantity, created_at
+  const sql =
+    // One pass over the lookback window with FILTERed sums (OPTIMIZATION.txt)
+    // instead of a materialized CTE scanned three times + three group-bys and
+    // three joins. Same windows, same sums (absent -> 0).
+    `with out_agg as (
+       select product_id, from_location_id as location_id,
+              coalesce(sum(quantity), 0) as total_qty,
+              coalesce(sum(quantity) filter (where created_at >= now() - (interval '1 day' * ($1::numeric / 2))), 0) as recent_qty,
+              coalesce(sum(quantity) filter (where created_at < now() - (interval '1 day' * ($1::numeric / 2))), 0) as older_qty
        from stock_transactions
        where transaction_type = 'out' and from_location_id is not null
          and created_at >= now() - (interval '1 day' * $1::numeric)
-     ),
-     recent_half as (
-       select product_id, location_id, coalesce(sum(quantity), 0) as qty
-       from out_tx where created_at >= now() - (interval '1 day' * ($1::numeric / 2))
-       group by product_id, location_id
-     ),
-     older_half as (
-       select product_id, location_id, coalesce(sum(quantity), 0) as qty
-       from out_tx where created_at < now() - (interval '1 day' * ($1::numeric / 2))
-       group by product_id, location_id
-     ),
-     total_out as (
-       select product_id, location_id, coalesce(sum(quantity), 0) as qty
-       from out_tx group by product_id, location_id
+       group by product_id, from_location_id
      )
      select s.product_id, s.location_id, s.quantity as current_stock,
             s.reserved_quantity, s.damaged_quantity, s.in_transit_quantity,
             p.name as product_name, p.sku as product_sku, p.unit, p.low_stock_threshold, p.category_id,
             l.name as location_name, l.cluster_id,
-            coalesce(t.qty, 0) as total_out_qty,
-            coalesce(r.qty, 0) as recent_half_qty,
-            coalesce(o.qty, 0) as older_half_qty
+            coalesce(a.total_qty, 0) as total_out_qty,
+            coalesce(a.recent_qty, 0) as recent_half_qty,
+            coalesce(a.older_qty, 0) as older_half_qty
      from stock s
      join products p on p.id = s.product_id
      join locations l on l.id = s.location_id
-     left join total_out t on t.product_id = s.product_id and t.location_id = s.location_id
-     left join recent_half r on r.product_id = s.product_id and r.location_id = s.location_id
-     left join older_half o on o.product_id = s.product_id and o.location_id = s.location_id
-     ${where}
-     order by p.name asc, l.name asc`,
-    params
-  );
+     left join out_agg a on a.product_id = s.product_id and a.location_id = s.location_id
+     ${where}`;
+  return { sql, params };
+}
+
+async function fetchBaseRows(client, filters, lookbackDays) {
+  const { sql, params } = baseQuery(filters, lookbackDays);
+  const { rows } = await client.query(`${sql} order by p.name asc, l.name asc`, params);
   return rows;
+}
+
+// SQL twin of deriveMetrics()'s risk rule, so GET /predictions/products can
+// filter by risk, count and LIMIT/OFFSET in the database instead of scoring
+// every (product, warehouse) row in memory and slicing one page out of it.
+// $1 = lookback days, $h = horizon days.
+// Cross-multiplied exactly like deriveMetrics() (no division -> no rounding
+// disagreement at boundaries).
+function riskSql(hParam) {
+  const recent = 'b.recent_half_qty::numeric';
+  const cover = `(coalesce(b.current_stock, 0)::numeric * ($1::numeric / 2))`;
+  return `case
+      when b.total_out_qty <= 0 then 'no_movement'
+      when ${recent} > 0 and ${cover} <= 7 * ${recent} then 'stockout_critical'
+      when ${recent} > 0 and ${cover} <= 14 * ${recent} then 'stockout_high'
+      when ${recent} > 0 and ${cover} > ($${hParam}::numeric * 3) * ${recent} then 'overstock'
+      else 'normal' end`;
+}
+
+async function fetchPredictionPage(client, filters, lookbackDays, horizonDays, { risk, query }) {
+  const { sql, params } = baseQuery(filters, lookbackDays);
+  const p = [...params, horizonDays];
+  const hParam = p.length;
+  let riskWhere = '';
+  if (risk) { p.push(risk); riskWhere = `where scored.risk = $${p.length}`; }
+  const scored = `with base as (${sql}),
+     scored as (select b.*, ${riskSql(hParam)} as risk from base b)
+     select * from scored ${riskWhere}`;
+  // Product, warehouse order; (product_id, location_id) is unique per row.
+  // ?cursor= / ?page= — see utils/keyset.js.
+  return keysetPage(client, {
+    baseSql: scored,
+    params: p,
+    keys: [
+      { col: 'product_name', dir: 'asc', type: 'text' },
+      { col: 'location_name', dir: 'asc', type: 'text' },
+      { col: 'product_id', dir: 'asc', type: 'uuid' },
+      { col: 'location_id', dir: 'asc', type: 'uuid' },
+    ],
+    sortId: 'predictions',
+    query,
+    sizes: PAGE_SIZES.reports,
+  });
 }
 
 function readHorizonLookback(query) {
@@ -156,25 +201,25 @@ function readHorizonLookback(query) {
 // GET /predictions/products?location_id=&category_id=&q=&risk=&horizon=&lookback=&page=&limit=
 router.get('/products', async (req, res) => {
   const { category_id, product_id, q, risk } = req.query;
-  const { page: pageN, limit: limitN } = pageParams(req.query.page, req.query.limit);
   try {
     const scopeLoc = scopeLocationId(req);
     const locationId = scopeLoc || req.query.location_id || null;
     const { lookbackDays, horizonDays } = readHorizonLookback(req.query);
 
-    const predictions = await withTenant(req.user.tenant_schema, async (client) => {
-      const rawRows = await fetchBaseRows(client, { locationId, categoryId: category_id, productId: product_id, q }, lookbackDays);
-      let rows = rawRows.map((r) => rowToPrediction(r, horizonDays, lookbackDays));
-      if (risk) rows = rows.filter((p) => p.risk === risk);
-      return rows;
-    });
-
-    const total = predictions.length;
-    const pageNum = pageN;
-    const limitNum = limitN;
-    const start = (pageNum - 1) * limitNum;
-    const pageRows = predictions.slice(start, start + limitNum);
-    return paginate(res, pageRows, total, pageN, limitN);
+    const page = await withTenant(req.user.tenant_schema, (client) =>
+      fetchPredictionPage(
+        client,
+        { locationId, categoryId: category_id, productId: product_id, q },
+        lookbackDays,
+        horizonDays,
+        { risk, query: req.query }
+      )
+    );
+    // The page's metrics come from the same rowToPrediction() as /summary
+    // and the CSV; the SQL risk (used to filter) is kept authoritative so a
+    // row never shows a different risk than the filter that selected it.
+    return sendKeyset(res, page, {}, (rows) =>
+      rows.map((r) => ({ ...rowToPrediction(r, horizonDays, lookbackDays), risk: r.risk })));
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -188,7 +233,9 @@ router.get('/summary', async (req, res) => {
     const locationId = scopeLoc || req.query.location_id || null;
     const { lookbackDays, horizonDays } = readHorizonLookback(req.query);
 
-    const summary = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const summary = await cachedValue(req, res, { group: 'inventory', resource: 'predictions.summary', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.forecast, lock: true }, () => withTenant(req.user.tenant_schema, async (client) => {
       const rawRows = await fetchBaseRows(client, { locationId, categoryId: category_id, productId: product_id, q }, lookbackDays);
       const predictions = rawRows.map((r) => rowToPrediction(r, horizonDays, lookbackDays));
 
@@ -213,7 +260,7 @@ router.get('/summary', async (req, res) => {
         top_stockout_risk,
         top_overstock_risk,
       };
-    });
+    }));
     return ok(res, summary);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
@@ -332,3 +379,8 @@ router.get('/export/csv', async (req, res) => {
 });
 
 module.exports = router;
+// reused by background exports (src/exports) — same scoring as /products, /summary, CSV
+module.exports.baseQuery = baseQuery;
+module.exports.riskSql = riskSql;
+module.exports.rowToPrediction = rowToPrediction;
+module.exports.readHorizonLookback = readHorizonLookback;

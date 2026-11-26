@@ -5,9 +5,10 @@ const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole, requireMinRole } = require('../middleware/roleCheck');
 const idempotency = require('../middleware/idempotency');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, wantsPagination, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { scopeLocationId } = require('../utils/reportScope');
-const { stockLevel } = require('../utils/stockLevel');
+const { stockLevel, AVAILABLE_SQL, THRESHOLD_SQL } = require('../utils/stockLevel');
 
 router.use(authenticate, checkSubscription);
 
@@ -15,30 +16,47 @@ router.use(authenticate, checkSubscription);
 // A manager/staff member is confined to their own warehouse — any
 // location_id they pass is ignored in favor of their assigned one, so a
 // stray/manipulated filter can't be used to see another warehouse's stock.
+// Pagination is opt-in (?page=&limit=, plus ?search= on product name/SKU):
+// without either the full filtered list is returned as before, for older
+// app builds (the app itself only calls this per product).
 router.get('/', async (req, res) => {
-  const { product_id } = req.query;
+  const { product_id, search } = req.query;
+  const paged = wantsPagination(req.query);
   try {
     const scopeLoc = scopeLocationId(req);
     const location_id = scopeLoc || req.query.location_id;
-    const stock = await withTenant(req.user.tenant_schema, async (client) => {
+    const result = await withTenant(req.user.tenant_schema, async (client) => {
       const conditions = [];
       const params = [];
       if (location_id) { params.push(location_id); conditions.push(`s.location_id = $${params.length}`); }
       if (product_id) { params.push(product_id); conditions.push(`s.product_id = $${params.length}`); }
+      if (search) { params.push(likePattern(search)); conditions.push(`(p.name ilike $${params.length} or p.sku ilike $${params.length})`); }
       const where = conditions.length ? `where ${conditions.join(' and ')}` : '';
-      const { rows } = await client.query(
-        `select s.*,
-                jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'image_url', p.image_url, 'low_stock_threshold', p.low_stock_threshold) as products,
-                jsonb_build_object('id', l.id, 'name', l.name) as locations
-         from stock s
+      const from = `from stock s
          join products p on p.id = s.product_id
          join locations l on l.id = s.location_id
-         ${where}`,
-        params
-      );
-      return rows;
+         ${where}`;
+      const baseSql = `select s.*,
+                jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'image_url', p.image_url, 'low_stock_threshold', p.low_stock_threshold) as products,
+                jsonb_build_object('id', l.id, 'name', l.name) as locations,
+                p.name as __sort_pname, l.name as __sort_lname
+         ${from}`;
+      if (!paged) {
+        const { rows } = await client.query(`select * from (${baseSql}) b order by b.__sort_pname, b.__sort_lname, b.id`, params);
+        return { rows: rows.map(({ __sort_pname, __sort_lname, ...r }) => r) };
+      }
+      // ?cursor= / ?page= — see utils/keyset.js.
+      return keysetPage(client, {
+        baseSql, params,
+        countSql: `select count(*)::int as count ${from}`,
+        keys: [{ col: '__sort_pname', dir: 'asc', type: 'text' }, { col: '__sort_lname', dir: 'asc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+        sortId: 'stock',
+        query: req.query,
+        sizes: PAGE_SIZES.reports,
+      });
     });
-    return ok(res, stock);
+    if (!paged) return ok(res, result.rows);
+    return sendKeyset(res, result);
   } catch (err) {
     return fail(res, err, err.status || 400);
   }
@@ -49,28 +67,63 @@ router.get('/', async (req, res) => {
 // (migrations/035): AVAILABLE = quantity - reserved_quantity; out_of_stock when
 // available <= 0, low_stock when available <= threshold (NULL -> 10, 0 valid).
 // Archived products are excluded (as on the dashboard summary).
+// The low/out rule is evaluated in SQL so only matching rows are ever read
+// (previously every stock row in the tenant was loaded and filtered in JS),
+// and the 30-day outflow is aggregated in SQL for just those products.
+// Ordered most urgent first (lowest available). Pagination is opt-in
+// (?page=&limit=); without it the full low list is returned as before.
 router.get('/low', async (req, res) => {
+  const paged = wantsPagination(req.query);
   try {
     const scopeLoc = scopeLocationId(req);
     const result = await withTenant(req.user.tenant_schema, async (client) => {
       const params = [];
-      let where = 'where p.is_active = true';
+      let where = `where p.is_active = true and ${AVAILABLE_SQL} <= ${THRESHOLD_SQL}`;
       if (scopeLoc) { params.push(scopeLoc); where += ` and s.location_id = $${params.length}`; }
-      const { rows: stockData } = await client.query(
-        `select s.*,
-                jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'low_stock_threshold', p.low_stock_threshold, 'image_url', p.image_url) as products,
-                jsonb_build_object('id', l.id, 'name', l.name) as locations
-         from stock s
+      const from = `from stock s
          join products p on p.id = s.product_id
          join locations l on l.id = s.location_id
-         ${where}`,
-        params
-      );
+         ${where}`;
+      const fullSql = `select s.*,
+                jsonb_build_object('id', p.id, 'name', p.name, 'sku', p.sku, 'low_stock_threshold', p.low_stock_threshold, 'image_url', p.image_url) as products,
+                jsonb_build_object('id', l.id, 'name', l.name) as locations,
+                ${AVAILABLE_SQL} as __sort_avail, p.name as __sort_pname
+         ${from}`;
+      // Paged: the display JSON is built by scalar subqueries, which PostgreSQL
+      // evaluates only for the rows that survive ORDER BY … LIMIT (OPTIMIZATION.txt).
+      // The join then hashes just id/name/threshold of products instead of every
+      // display column — no spill to disk at work_mem 4 MB. Same rows, same JSON.
+      const pagedSql = `select s.*,
+                (select jsonb_build_object('id', p2.id, 'name', p2.name, 'sku', p2.sku, 'low_stock_threshold', p2.low_stock_threshold, 'image_url', p2.image_url)
+                   from products p2 where p2.id = s.product_id) as products,
+                (select jsonb_build_object('id', l2.id, 'name', l2.name) from locations l2 where l2.id = s.location_id) as locations,
+                ${AVAILABLE_SQL} as __sort_avail, p.name as __sort_pname
+         ${from}`;
 
-      const low = stockData
+      // Most urgent first: lowest available, then product name, then id.
+      let page;
+      if (paged) {
+        page = await keysetPage(client, {
+          baseSql: pagedSql, params,
+          countSql: `select count(*)::int as count ${from}`,
+          keys: [
+            { col: '__sort_avail', dir: 'asc', type: 'numeric' },
+            { col: '__sort_pname', dir: 'asc', type: 'text' },
+            { col: 'id', dir: 'asc', type: 'uuid' },
+          ],
+          sortId: 'stock_low',
+          query: req.query,
+          sizes: PAGE_SIZES.reports,
+        });
+      } else {
+        const { rows } = await client.query(`select * from (${fullSql}) b order by b.__sort_avail, b.__sort_pname, b.id`, params);
+        page = { rows: rows.map(({ __sort_avail, __sort_pname, ...r }) => r) };
+      }
+
+      const low = page.rows
         .map((s) => ({ ...s, ...stockLevel(s, s.products?.low_stock_threshold) }))
         .filter((s) => s.stock_level !== 'in_stock');
-      if (low.length === 0) return [];
+      if (low.length === 0) return { ...page, rows: [] };
 
       const productIds = [...new Set(low.map((s) => s.product_id))];
       const thirtyDaysAgo = new Date();
@@ -80,23 +133,27 @@ router.get('/low', async (req, res) => {
       let movementWhere = "where product_id = any($1) and transaction_type = 'out' and created_at >= $2";
       if (scopeLoc) { movementParams.push(scopeLoc); movementWhere += ` and from_location_id = $${movementParams.length}`; }
       const { rows: movements } = await client.query(
-        `select product_id, quantity from stock_transactions ${movementWhere}`,
+        `select product_id, coalesce(sum(quantity), 0) as quantity
+         from stock_transactions ${movementWhere}
+         group by product_id`,
         movementParams
       );
 
       const outflowByProduct = {};
       movements.forEach((m) => {
-        outflowByProduct[m.product_id] = (outflowByProduct[m.product_id] || 0) + parseFloat(m.quantity);
+        outflowByProduct[m.product_id] = parseFloat(m.quantity) || 0;
       });
 
-      return low.map((s) => {
+      const rows = low.map((s) => {
         const totalOut30d = outflowByProduct[s.product_id] || 0;
         const avgDailyOut = totalOut30d / 30;
         const days_remaining = avgDailyOut > 0 ? Math.max(0, Math.floor(s.available / avgDailyOut)) : null;
         return { ...s, avg_daily_out: avgDailyOut, days_remaining };
       });
+      return { ...page, rows };
     });
-    return ok(res, result);
+    if (!paged) return ok(res, result.rows);
+    return sendKeyset(res, result);
   } catch (err) {
     return fail(res, err, err.status || 400);
   }

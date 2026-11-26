@@ -12,6 +12,7 @@ const authenticate = require('../middleware/auth');
 const { ok, fail, stripSensitive } = require('../utils/response');
 const crypto = require('crypto');
 const { sendSignupNotification, sendPasswordResetEmail } = require('../utils/notifyEmail');
+const { isEmailTaken, registerLogin, EMAIL_TAKEN_MESSAGE } = require('../utils/userAccounts');
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -34,6 +35,9 @@ const signupLimiter = rateLimit({
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const PASSWORD_RESET_REQUIRED_MESSAGE =
+  'Your account needs a new password. Please use "Forgot Password?" to set one.';
+
 // POST /auth/login
 router.post('/login', authLimiter, async (req, res) => {
   const { email, password } = req.body;
@@ -48,6 +52,7 @@ router.post('/login', authLimiter, async (req, res) => {
   );
   if (saRows.length > 0) {
     const sa = saRows[0];
+    if (!sa.password_hash) return fail(res, 'Invalid email or password', 401);
     const match = await bcrypt.compare(password, sa.password_hash);
     if (!match) return fail(res, 'Invalid email or password', 401);
     const tokenPayload = { sub: sa.id, role: 'super_admin' };
@@ -79,6 +84,15 @@ router.post('/login', authLimiter, async (req, res) => {
     return rows[0] || null;
   });
   if (!profile) return fail(res, 'Your account is inactive. Contact your administrator.', 401);
+
+  // Accounts created while sign-in ran through Supabase Auth have no local
+  // password hash, and that old project is gone, so the old password cannot be
+  // checked. bcrypt.compare would throw on a missing hash (a 500); instead tell
+  // the user how to recover. /auth/forgot-password -> /auth/reset-password sets
+  // a fresh hash for them.
+  if (!profile.password_hash) {
+    return fail(res, PASSWORD_RESET_REQUIRED_MESSAGE, 401);
+  }
 
   const match = await bcrypt.compare(password, profile.password_hash);
   if (!match) return fail(res, 'Invalid email or password', 401);
@@ -193,11 +207,8 @@ router.post('/signup', signupLimiter, async (req, res) => {
   const normalizedEmail = email.trim().toLowerCase();
   const fullName = [first_name, last_name].filter(Boolean).map((p) => String(p).trim()).join(' ');
 
-  const { rows: existing } = await pool.query(
-    'select 1 from public.tenant_user_index where email = $1',
-    [normalizedEmail]
-  );
-  if (existing.length > 0) return fail(res, 'An account with this email already exists.', 409);
+  // Checked before provisioning a whole tenant schema, so a taken email fails fast.
+  if (await isEmailTaken(normalizedEmail)) return fail(res, EMAIL_TAKEN_MESSAGE, 409);
 
   const schemaName = await generateUniqueSchemaName(pool, organization_name.trim());
   const userId = uuidv4();
@@ -223,16 +234,15 @@ router.post('/signup', signupLimiter, async (req, res) => {
          values ($1, $2, $3, $4, 'admin', $5) returning *`,
         [userId, normalizedEmail, fullName, phone ? String(phone).trim() : null, passwordHash]
       );
+      // Same transaction as the user row; a race on the email rolls both back and
+      // the catch below removes the just-provisioned company and schema.
+      await registerLogin(client, { userId, schemaName, email: normalizedEmail });
       return rows[0];
     });
 
-    await pool.query(
-      'insert into public.tenant_user_index (user_id, schema_name, email) values ($1, $2, $3)',
-      [userId, schemaName, normalizedEmail]
-    );
-
     sendSignupNotification({ first_name, last_name, email: normalizedEmail, phone, organization_name, req });
 
+    await require('../utils/cache').invalidate(require('../utils/cache').PLATFORM, ['platform']); // super-admin stats
     return ok(res, stripSensitive({ ...adminProfile, company: { name: organization_name.trim(), schema_name: schemaName } }), 201);
   } catch (err) {
     if (companyCreated) {

@@ -4,7 +4,10 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern, wantsPagination } = require('../utils/response');
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
+const { listOrKeyset, sendListOrKeyset } = require('../utils/keyset');
 
 router.use(authenticate, checkSubscription);
 
@@ -30,13 +33,29 @@ const LOCATION_SELECT = `
 `;
 
 // GET /locations
+// Full list unless page/limit/cursor is sent (see utils/keyset.js); ?search= on name.
 router.get('/', async (req, res) => {
   try {
-    const locations = await withTenant(req.user.tenant_schema, async (client) => {
-      const { rows } = await client.query(`${LOCATION_SELECT} order by l.name`);
-      return rows;
+    const load = () => withTenant(req.user.tenant_schema, async (client) => {
+      const params = [];
+      let where = '';
+      if (req.query.search) { params.push(likePattern(req.query.search)); where = `where l.name ilike $${params.length}`; }
+      const from = `from locations l left join clusters c on c.id = l.cluster_id ${where}`;
+      return listOrKeyset(client, req.query, {
+        baseSql: `select l.*, case when c.id is null then null else jsonb_build_object('id', c.id, 'name', c.name) end as clusters ${from}`,
+        params,
+        countSql: `select count(*)::int as count ${from}`,
+        keys: [{ col: 'name', dir: 'asc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+        sortId: 'locations',
+        sizes: PAGE_SIZES.dropdown,
+      });
     });
-    return ok(res, locations);
+    // Unpaged full list (what the app's dropdowns request) is cached in Redis
+    // per tenant; paged requests always read PostgreSQL. See utils/cache.js.
+    const result = wantsPagination(req.query)
+      ? await load()
+      : await cachedValue(req, res, { group: 'locations', resource: 'locations.list', params: req.query, ttl: cache.TTL.locations }, load);
+    return sendListOrKeyset(res, result);
   } catch (err) {
     return fail(res, err.message);
   }

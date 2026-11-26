@@ -132,12 +132,27 @@ const fail = (res, messageOrErr, statusCode = 400) => {
   return res.status(status).json({ success: false, error: message || 'Request failed' });
 };
 
-const paginate = (res, data, total, page, limit) =>
-  res.status(200).json({
-    success: true,
-    data,
-    meta: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) }
-  });
+// Pagination metadata shared by every paginated list endpoint.
+// `pages` is the original field name and is kept for older app builds;
+// `total_pages` / `has_next` / `has_previous` are the standard names.
+// `extra` lets keyset (cursor) endpoints add `next_cursor`.
+const pageMeta = (total, page, limit, extra = {}) => {
+  const t = Number(total) || 0;
+  const p = Number(page) || 1;
+  const l = Number(limit) || 1;
+  const totalPages = Math.ceil(t / l);
+  return {
+    total: t,
+    page: p,
+    limit: l,
+    pages: totalPages,
+    total_pages: totalPages,
+    has_next: p < totalPages,
+    has_previous: p > 1,
+    ...extra,
+  };
+};
+
 
 // admin_users/super_admins rows are frequently spread verbatim (`select *`,
 // `returning *`) straight into a response — this strips the bcrypt hash
@@ -158,4 +173,45 @@ const pageParams = (page, limit, { def = 20, max = 200 } = {}) => {
   return { page: p, limit: l, offset: (p - 1) * l };
 };
 
-module.exports = { ok, fail, mapDbError, paginate, pageParams, stripSensitive, stripSensitiveList };
+// Default / maximum page sizes per kind of list. Defaults are what an endpoint
+// uses when the client sends no `limit`; the max is the hard ceiling no client
+// can exceed (prevents excessive data loading).
+// Standard page size for every list endpoint: default 50, min 1, max 200.
+// (Kept as named groups so a module can be tuned later without touching
+// call sites.)
+const PAGE_SIZES = {
+  default:      { def: 50, max: 200 },
+  employees:    { def: 50, max: 200 },
+  transactions: { def: 50, max: 200 },
+  reports:      { def: 50, max: 200 },
+  dropdown:     { def: 50, max: 200 },
+  hierarchy:    { def: 50, max: 200 },
+};
+
+// Strict `limit` validation for list endpoints: absent -> default; a whole
+// number >= 1 -> used, capped at the maximum; anything else (0, negative,
+// decimal, text) -> 400.
+function parseLimit(raw, { def = 50, max = 200 } = {}) {
+  if (raw === undefined || raw === null || raw === '') return def;
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s) || Number(s) < 1) {
+    throw Object.assign(new Error(`limit must be a whole number between 1 and ${max}`), { status: 400 });
+  }
+  return Math.min(Number(s), max);
+}
+
+// Endpoints that historically returned their FULL list stay backward
+// compatible: they only paginate when the client opts in by sending `page`
+// or `limit`. Older app builds that send neither keep getting the plain array.
+const wantsPagination = (query) =>
+  Boolean(query) && (query.page !== undefined || query.limit !== undefined || query.cursor !== undefined);
+
+// Cursor (keyset) pagination lives in ./keyset.js.
+
+// Escapes LIKE/ILIKE wildcards in user search text.
+const likePattern = (s) => `%${String(s).replace(/[\\%_]/g, '\\$&')}%`;
+
+module.exports = {
+  ok, fail, mapDbError, pageMeta, pageParams, parseLimit, PAGE_SIZES, wantsPagination,
+  likePattern, stripSensitive, stripSensitiveList,
+};

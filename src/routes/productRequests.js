@@ -5,11 +5,15 @@ const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireMinRole } = require('../middleware/roleCheck');
 const idempotency = require('../middleware/idempotency');
-const { ok, fail, paginate, pageParams } = require('../utils/response');
+const { ok, fail, PAGE_SIZES } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { notifyRequestEvent } = require('../utils/requestNotifications');
 const { scopeLocationId } = require('../utils/reportScope');
 const { resolveDateBounds } = require('../utils/dateRange');
 const { stringify } = require('csv-stringify/sync');
+
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
 
 router.use(authenticate, checkSubscription);
 
@@ -105,7 +109,9 @@ async function loadRoutesAndHistory(client, id) {
 router.get('/reports/summary', async (req, res) => {
   try {
     const scopeLoc = scopeLocationId(req);
-    const summary = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const summary = await cachedValue(req, res, { group: 'inventory', resource: 'product_requests.summary', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.report }, () => withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildRequestFilters(req.query, 'pr', scopeLoc);
       const { rows: statusRows } = await client.query(
         `select pr.status, count(*)::int as count, coalesce(sum(pr.quantity), 0) as quantity
@@ -121,7 +127,7 @@ router.get('/reports/summary', async (req, res) => {
         total_quantity += parseFloat(r.quantity || 0);
       });
       return { total_requests, total_quantity, by_status };
-    });
+    }));
     return ok(res, summary);
   } catch (err) {
     return fail(res, err, err.status || 400);
@@ -176,25 +182,22 @@ router.get('/export/csv', async (req, res) => {
 
 // GET /product-requests — paginated, filterable
 router.get('/', async (req, res) => {
-  const { page = 1, limit = 20 } = req.query;
-  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
-
   try {
     const scopeLoc = scopeLocationId(req);
-    const { rows, count } = await withTenant(req.user.tenant_schema, async (client) => {
+    // ?cursor=<pagination.next_cursor> or legacy ?page= — see utils/keyset.js.
+    const page = await withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildRequestFilters(req.query, 'pr', scopeLoc);
-
-      const { rows: countRows } = await client.query(`select count(*)::int as count from product_requests pr ${where}`, params);
-      const count = countRows[0].count;
-
-      const limitParams = [...params, limitN, offset];
-      const { rows } = await client.query(
-        `${SELECT_JOINED} ${where} order by pr.created_at desc limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
-      return { rows, count };
+      return keysetPage(client, {
+        baseSql: `${SELECT_JOINED} ${where}`,
+        params,
+        countSql: `select count(*)::int as count from product_requests pr ${where}`,
+        keys: [{ col: 'created_at', dir: 'desc', type: 'timestamptz' }, { col: 'id', dir: 'desc', type: 'uuid' }],
+        sortId: 'product_requests',
+        query: req.query,
+        sizes: PAGE_SIZES.transactions,
+      });
     });
-    return paginate(res, rows, count, pageN, limitN);
+    return sendKeyset(res, page);
   } catch (err) {
     return fail(res, err, err.status || 400);
   }
@@ -399,3 +402,4 @@ router.post('/:id/cancel', requireMinRole('staff'), idempotency, async (req, res
 });
 
 module.exports = router;
+module.exports.buildRequestFilters = buildRequestFilters; // reused by background exports (src/exports)

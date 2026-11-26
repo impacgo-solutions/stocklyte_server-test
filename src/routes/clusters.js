@@ -4,7 +4,10 @@ const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, wantsPagination } = require('../utils/response');
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
+const { listOrKeyset, sendListOrKeyset } = require('../utils/keyset');
 
 router.use(authenticate, checkSubscription);
 
@@ -12,17 +15,25 @@ router.use(authenticate, checkSubscription);
 // Locations screen's cluster picker / summary.
 router.get('/', async (req, res) => {
   try {
-    const clusters = await withTenant(req.user.tenant_schema, async (client) => {
-      const { rows } = await client.query(
-        `select c.*, coalesce(l.location_count, 0)::int as location_count
+    // Full list unless page/limit/cursor is sent (see utils/keyset.js).
+    const load = () => withTenant(req.user.tenant_schema, (client) =>
+      listOrKeyset(client, req.query, {
+        baseSql: `select c.*, coalesce(l.location_count, 0)::int as location_count
          from clusters c
          left join (select cluster_id, count(*) as location_count from locations where cluster_id is not null group by cluster_id) l
-           on l.cluster_id = c.id
-         order by c.name`
-      );
-      return rows;
-    });
-    return ok(res, clusters);
+           on l.cluster_id = c.id`,
+        countSql: 'select count(*)::int as count from clusters',
+        keys: [{ col: 'name', dir: 'asc', type: 'text' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+        sortId: 'clusters',
+        sizes: PAGE_SIZES.dropdown,
+      })
+    );
+    // Unpaged full list (what the app's dropdowns request) is cached in Redis
+    // per tenant; paged requests always read PostgreSQL. See utils/cache.js.
+    const result = wantsPagination(req.query)
+      ? await load()
+      : await cachedValue(req, res, { group: 'locations', resource: 'clusters.list', params: req.query, ttl: cache.TTL.locations }, load);
+    return sendListOrKeyset(res, result);
   } catch (err) {
     return fail(res, err.message);
   }

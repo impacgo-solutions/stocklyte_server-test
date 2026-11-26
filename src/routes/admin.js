@@ -7,7 +7,13 @@ const { pool, withTenant, SCHEMA_NAME_RE } = require('../utils/db');
 const { generateUniqueSchemaName, createTenantSchema } = require('../utils/tenantProvisioning');
 const authenticate = require('../middleware/auth');
 const { requireRole } = require('../middleware/roleCheck');
-const { ok, fail, stripSensitive, stripSensitiveList } = require('../utils/response');
+const { ok, fail, stripSensitive, stripSensitiveList, PAGE_SIZES, likePattern } = require('../utils/response');
+const { listOrKeyset, sendListOrKeyset } = require('../utils/keyset');
+const cache = require('../utils/cache');
+const metrics = require('../utils/metrics');
+const { invalidateSubscription } = require('../utils/subscription');
+const { respondCached } = require('../middleware/cache');
+const { normalizeEmail, assertEmailAvailable, registerLogin } = require('../utils/userAccounts');
 
 // Only the platform super_admin (created once via supabase/create_admin.js) can reach these routes.
 router.use(authenticate, requireRole('super_admin'));
@@ -30,11 +36,21 @@ function assertKnownSchema(schemaName) {
 // GET /admin/companies — every tenant, with a count of admins already provisioned so the
 // admin app can prompt "Add Company Admin" for ones that don't have one yet, plus that
 // tenant's first-created admin's name/email for the Admin Management table's ADMIN
-// column. Each admin_users table lives inside its own tenant schema (not `public`), so
-// this can't be a single cross-schema join — one lightweight per-company lookup instead,
-// run in parallel. Fine at super-admin-console scale (tens of tenants, not thousands).
-router.get('/companies', async (_req, res) => {
-  const { rows } = await pool.query(`
+// column. Each admin_users table lives inside its own tenant schema, so the primary
+// admin is read with ONE `union all` statement across the listed companies' schemas
+// (previously one transaction per company — an N+1).
+// Pagination is opt-in (?page=&limit=, plus ?search= on name/schema); without it every
+// company is returned as before.
+router.get('/companies', async (req, res) => {
+  const params = [];
+  let where = '';
+  if (req.query.search) {
+    params.push(likePattern(req.query.search));
+    where = `where c.name ilike $${params.length} or c.schema_name ilike $${params.length}`;
+  }
+  // Full list unless page/limit/cursor is sent (newest first; see utils/keyset.js).
+  const result = await listOrKeyset(pool, req.query, {
+    baseSql: `
     select c.*, coalesce(t.admin_count, 0)::int as admin_count,
            (c.trial_ends_at::date - current_date) as trial_days_left
     from public.companies c
@@ -43,24 +59,48 @@ router.get('/companies', async (_req, res) => {
       from public.tenant_user_index
       group by schema_name
     ) t on t.schema_name = c.schema_name
-    order by c.created_at desc
-  `);
+    ${where}`,
+    params,
+    countSql: `select count(*)::int as count from public.companies c ${where}`,
+    keys: [{ col: 'created_at', dir: 'desc', type: 'timestamptz' }, { col: 'id', dir: 'desc', type: 'uuid' }],
+    sortId: 'companies',
+    sizes: PAGE_SIZES.default,
+  });
+  const { rows } = result;
 
-  const withPrimaryAdmin = await Promise.all(rows.map(async (company) => {
-    try {
-      const admin = await withTenant(company.schema_name, async (client) => {
-        const { rows: adminRows } = await client.query(
-          `select full_name, email from admin_users order by created_at limit 1`
-        );
-        return adminRows[0] || null;
-      });
-      return { ...company, admin_name: admin?.full_name || null, admin_email: admin?.email || null };
-    } catch {
-      return { ...company, admin_name: null, admin_email: null };
+  // Only schemas that really exist and have a valid name (identifiers can't be bound).
+  const schemas = rows.map((c) => c.schema_name).filter((n) => SCHEMA_NAME_RE.test(n));
+  const adminBySchema = {};
+  if (schemas.length > 0) {
+    const { rows: present } = await pool.query(
+      `select n.nspname from pg_namespace n
+       join pg_class t on t.relnamespace = n.oid and t.relname = 'admin_users' and t.relkind = 'r'
+       where n.nspname = any($1)`,
+      [schemas]
+    );
+    const parts = present.map(({ nspname }, i) =>
+      `(select $${i + 1}::text as schema_name, full_name, email from "${nspname}".admin_users order by created_at limit 1)`
+    );
+    if (parts.length > 0) {
+      try {
+        const { rows: admins } = await pool.query(parts.join(' union all '), present.map((p) => p.nspname));
+        for (const a of admins) adminBySchema[a.schema_name] = a;
+      } catch (_) {
+        // One broken tenant schema must not blank every row: fall back to the
+        // per-schema lookup (bounded by the page) so only that tenant shows null.
+        await Promise.all(present.map(async ({ nspname }) => {
+          try {
+            const { rows: a } = await pool.query(`select full_name, email from "${nspname}".admin_users order by created_at limit 1`);
+            if (a[0]) adminBySchema[nspname] = a[0];
+          } catch (_e) { /* leave null */ }
+        }));
+      }
     }
+  }
+  return sendListOrKeyset(res, result, (list) => list.map((company) => {
+    const admin = adminBySchema[company.schema_name];
+    return { ...company, admin_name: admin?.full_name || null, admin_email: admin?.email || null };
   }));
-
-  return ok(res, withPrimaryAdmin);
 });
 
 // POST /admin/companies { companyName } — provisions a brand new tenant schema (cloned
@@ -83,6 +123,7 @@ router.post('/companies', createLimiter, async (req, res) => {
       `insert into public.companies (name, schema_name, created_by) values ($1, $2, $3) returning *`,
       [companyName.trim(), schemaName, req.user.id]
     );
+    await cache.invalidate(cache.PLATFORM, ['platform']);
     return ok(res, rows[0], 201);
   } catch (err) {
     // Schema was created but the registry row failed — drop the orphaned schema so a
@@ -102,11 +143,17 @@ router.get('/companies/:schemaName/admins', async (req, res) => {
   }
   const { rows: known } = await pool.query('select 1 from public.companies where schema_name = $1', [schemaName]);
   if (known.length === 0) return fail(res, 'Unknown company', 404);
-  const admins = await withTenant(schemaName, async (client) => {
-    const { rows } = await client.query('select * from admin_users order by created_at');
-    return rows;
-  });
-  return ok(res, stripSensitiveList(admins));
+  // Full list unless page/limit/cursor is sent (see utils/keyset.js).
+  const result = await withTenant(schemaName, (client) =>
+    listOrKeyset(client, req.query, {
+      baseSql: 'select * from admin_users',
+      countSql: 'select count(*)::int as count from admin_users',
+      keys: [{ col: 'created_at', dir: 'asc', type: 'timestamptz' }, { col: 'id', dir: 'asc', type: 'uuid' }],
+      sortId: `company_admins:${schemaName}`,
+      sizes: PAGE_SIZES.employees,
+    })
+  );
+  return sendListOrKeyset(res, result, stripSensitiveList);
 });
 
 // POST /admin/companies/:schemaName/admins — creates the Company Admin inside that
@@ -132,32 +179,27 @@ router.post('/companies/:schemaName/admins', createLimiter, async (req, res) => 
   if (companyRows.length === 0) return fail(res, 'Unknown company', 404);
 
   try {
-    const { rows: dup } = await pool.query(
-      'select 1 from public.tenant_user_index where email = $1',
-      [email.trim().toLowerCase()]
-    );
-    if (dup.length > 0) return fail(res, 'An account with this email already exists.', 409);
+    const normalizedEmail = normalizeEmail(email);
+    await assertEmailAvailable(normalizedEmail);
 
     const userId = uuidv4();
     const passwordHash = await bcrypt.hash(password, 10);
 
+    // User row and login entry commit together (same transaction) or not at all.
     const adminProfile = await withTenant(schemaName, async (client) => {
       const { rows } = await client.query(
         `insert into admin_users (id, email, full_name, phone, role, password_hash)
          values ($1, $2, $3, $4, 'admin', $5) returning *`,
-        [userId, email.trim().toLowerCase(), fullName, phone, passwordHash]
+        [userId, normalizedEmail, fullName, phone, passwordHash]
       );
+      await registerLogin(client, { userId, schemaName, email: normalizedEmail });
       return rows[0];
     });
 
-    await pool.query(
-      'insert into public.tenant_user_index (user_id, schema_name, email) values ($1, $2, $3)',
-      [userId, schemaName, email.trim().toLowerCase()]
-    );
-
+    await cache.invalidate(cache.PLATFORM, ['platform']);
     return ok(res, stripSensitive(adminProfile), 201);
   } catch (err) {
-    return fail(res, err.message);
+    return fail(res, err);
   }
 });
 
@@ -201,6 +243,7 @@ router.patch('/companies/:schemaName/subscription', async (req, res) => {
     values
   );
   if (rows.length === 0) return fail(res, 'Unknown company', 404);
+  await invalidateSubscription(schemaName); // applies immediately, not after the 60 s cache TTL
   return ok(res, rows[0]);
 });
 
@@ -234,6 +277,7 @@ router.post('/companies/:schemaName/extend-trial', createLimiter, async (req, re
     [parsedDays, schemaName]
   );
   if (rows.length === 0) return fail(res, 'Unknown company', 404);
+  await invalidateSubscription(schemaName); // applies immediately, not after the 60 s cache TTL
   return ok(res, rows[0]);
 });
 
@@ -256,6 +300,7 @@ router.post('/companies/:schemaName/suspend', createLimiter, async (req, res) =>
     [schemaName]
   );
   if (rows.length === 0) return fail(res, 'Unknown company', 404);
+  await invalidateSubscription(schemaName); // applies immediately, not after the 60 s cache TTL
   return ok(res, rows[0]);
 });
 
@@ -278,11 +323,61 @@ router.post('/companies/:schemaName/reactivate', createLimiter, async (req, res)
     [schemaName]
   );
   if (rows.length === 0) return fail(res, 'Unknown company', 404);
+  await invalidateSubscription(schemaName); // applies immediately, not after the 60 s cache TTL
   return ok(res, rows[0]);
 });
 
 // GET /admin/dashboard/stats — live company/trial health summary for the admin Dashboard.
-router.get('/dashboard/stats', async (_req, res) => {
+// GET /admin/cache/stats — Redis cache metrics for monitoring (super admin
+// only): hits / misses / hit ratio, bypasses (Redis off or down), errors,
+// breaker state, invalidations, average hit / miss time, Redis memory, TTLs.
+// Counters are per API process (since its start). No keys, values or
+// connection details are exposed.
+router.get('/cache/stats', async (_req, res) => ok(res, await cache.stats()));
+
+// GET /admin/exports/stats — background export monitoring (super admin):
+// jobs by status, average processing / queue-wait time, records and bytes
+// produced, failures, last 24 h and all time. Worker memory / CPU are logged
+// by the worker process itself ("worker metrics" lines).
+async function exportStats() {
+  const { rows: [s] } = await pool.query(`
+    select count(*)::int as total,
+           count(*) filter (where status = 'queued')::int as queued,
+           count(*) filter (where status = 'processing')::int as running,
+           count(*) filter (where status = 'completed')::int as completed,
+           count(*) filter (where status = 'failed')::int as failed,
+           count(*) filter (where status = 'cancelled')::int as cancelled,
+           count(*) filter (where status = 'expired')::int as expired,
+           count(*) filter (where created_at > now() - interval '24 hours')::int as last_24h,
+           round(avg(extract(epoch from completed_at - started_at)) filter (where status = 'completed')::numeric, 2) as avg_processing_s,
+           round(avg(extract(epoch from started_at - created_at)) filter (where started_at is not null)::numeric, 2) as avg_queue_wait_s,
+           coalesce(sum(processed_records) filter (where status in ('completed', 'expired')), 0)::bigint as records_exported,
+           coalesce(sum(file_size) filter (where status = 'completed'), 0)::bigint as bytes_stored,
+           max(file_size) as largest_file_bytes
+    from public.export_jobs`);
+  return s;
+}
+router.get('/exports/stats', async (_req, res) => ok(res, await exportStats()));
+
+// GET /admin/metrics — one monitoring snapshot (PERFORMANCE.txt component 12):
+// API latency per route (p50/p95/p99, 4xx/5xx), pagination + dashboard
+// timings, PostgreSQL query latency, slow queries (SQL text only, schema names
+// masked, never parameter values), pool usage and connection-wait time,
+// event-loop delay, Redis hit/miss, background export jobs. Counters are per
+// API process since start. Super admin only (router.use above).
+router.get('/metrics', async (_req, res) => {
+  const [cacheStats, exportsStats] = await Promise.all([
+    cache.stats().catch((e) => ({ error: e.message })),
+    exportStats().catch(() => null), // table may not exist before migration 039
+  ]);
+  return ok(res, { ...metrics.snapshot(), cache: cacheStats, exports: exportsStats });
+});
+
+// Cached 60 s (platform scope — super admin only, enforced by router.use
+// above before the cache is read); invalidated on company / subscription changes.
+router.get('/dashboard/stats', async (req, res) => respondCached(req, res,
+  { tenant: cache.PLATFORM, group: 'platform', resource: 'admin.dashboard.stats', ttl: cache.TTL.platform },
+  async () => {
   const { rows: [totals] } = await pool.query(`
     select
       count(*)::int as total,
@@ -301,11 +396,11 @@ router.get('/dashboard/stats', async (_req, res) => {
   const { rows: recent } = await pool.query(`
     select id, name, schema_name, subscription_status, trial_ends_at, created_at
     from public.companies
-    order by created_at desc
+    order by created_at desc, id desc
     limit 5
   `);
 
-  return ok(res, { ...totals, recent });
-});
+  return { ...totals, recent };
+}));
 
 module.exports = router;

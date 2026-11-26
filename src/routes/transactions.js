@@ -3,9 +3,13 @@ const router = require('express').Router();
 const { withTenant } = require('../utils/db');
 const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
-const { ok, fail, paginate, pageParams } = require('../utils/response');
+const { ok, fail, PAGE_SIZES } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { scopeLocationId } = require('../utils/reportScope');
 const { resolveDateBounds, parseTzOffset } = require('../utils/dateRange');
+
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
 
 router.use(authenticate, checkSubscription);
 
@@ -60,27 +64,25 @@ function buildTransactionFilters(query, alias = 't', scopeLoc = null) {
   return { where: conditions.length ? `where ${conditions.join(' and ')}` : '', params };
 }
 
-// GET /transactions — paginated, filterable (from_date/to_date honour `tz`)
+// GET /transactions — paginated, filterable (from_date/to_date honour `tz`).
+// ?cursor=<pagination.next_cursor> (keyset, newest first by (created_at, id))
+// or legacy ?page= — see utils/keyset.js.
 router.get('/', async (req, res) => {
-  const { page = 1, limit = 20 } = req.query;
-  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
-
   try {
     const scopeLoc = scopeLocationId(req);
-    const { rows, count } = await withTenant(req.user.tenant_schema, async (client) => {
+    const page = await withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildTransactionFilters(req.query, 't', scopeLoc);
-
-      const { rows: countRows } = await client.query(`select count(*)::int as count from stock_transactions t ${where}`, params);
-      const count = countRows[0].count;
-
-      const limitParams = [...params, limitN, offset];
-      const { rows } = await client.query(
-        `${SELECT_JOINED} ${where} order by t.created_at desc limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
-      return { rows, count };
+      return keysetPage(client, {
+        baseSql: `${SELECT_JOINED} ${where}`,
+        params,
+        countSql: `select count(*)::int as count from stock_transactions t ${where}`,
+        keys: [{ col: 'created_at', dir: 'desc', type: 'timestamptz' }, { col: 'id', dir: 'desc', type: 'uuid' }],
+        sortId: 'transactions',
+        query: req.query,
+        sizes: PAGE_SIZES.transactions,
+      });
     });
-    return paginate(res, rows, count, pageN, limitN);
+    return sendKeyset(res, page);
   } catch (err) {
     return fail(res, err.message, err.status || 400);
   }
@@ -104,7 +106,9 @@ const TRANSACTION_TYPES = ['in', 'out', 'transfer', 'adjustment', 'damage', 'dam
 router.get('/summary', async (req, res) => {
   try {
     const scopeLoc = scopeLocationId(req);
-    const summary = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    const summary = await cachedValue(req, res, { group: 'inventory', resource: 'transactions.summary', scope: scopeLoc || 'all', params: req.query, ttl: cache.TTL.report }, () => withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildTransactionFilters(req.query, 't', scopeLoc);
       // Transfer quantity rule (same as /reports/stock-movement and
       // /reports/inventory-movement/summary): organisation-wide a transfer
@@ -143,12 +147,19 @@ router.get('/summary', async (req, res) => {
       if (!Number.isFinite(topN) || topN < 1) topN = 8;
       if (topN > 50) topN = 50;
       const prodParams = [...params, topN];
+      // Aggregate by product_id first, join products only for the grouped rows
+      // (OPTIMIZATION.txt): same result as grouping by (product_id, name, sku)
+      // after the 1:1 join, without carrying name/sku through every row.
       const { rows: prodRows } = await client.query(
-        `select t.product_id, p.name, p.sku, count(*)::int as count, coalesce(sum(${QTY}), 0)::float8 as quantity
-         from stock_transactions t join products p on p.id = t.product_id
-         ${where}
-         group by t.product_id, p.name, p.sku
-         order by quantity desc, p.name asc
+        `with agg as (
+           select t.product_id, count(*)::int as count, coalesce(sum(${QTY}), 0)::float8 as quantity
+           from stock_transactions t
+           ${where}
+           group by t.product_id
+         )
+         select a.product_id, p.name, p.sku, a.count, a.quantity
+         from agg a join products p on p.id = a.product_id
+         order by a.quantity desc, p.name asc
          limit $${prodParams.length}`,
         prodParams
       );
@@ -158,10 +169,14 @@ router.get('/summary', async (req, res) => {
       const tzMinutes = parseTzOffset(req.query.tz);
       const dayParams = [...params, tzMinutes];
       const { rows: dayRows } = await client.query(
-        `select to_char((t.created_at at time zone 'UTC') + make_interval(mins => $${dayParams.length}::int), 'YYYY-MM-DD') as day,
-                t.transaction_type, coalesce(sum(${QTY}), 0)::float8 as quantity
-         from stock_transactions t ${where}
-         group by 1, 2
+        // Truncate per row, format per GROUP (to_char once per day, not per row).
+        `select to_char(d.day, 'YYYY-MM-DD') as day, d.transaction_type, d.quantity
+         from (
+           select date_trunc('day', (t.created_at at time zone 'UTC') + make_interval(mins => $${dayParams.length}::int)) as day,
+                  t.transaction_type, coalesce(sum(${QTY}), 0)::float8 as quantity
+           from stock_transactions t ${where}
+           group by 1, 2
+         ) d
          order by 1 asc`,
         dayParams
       );
@@ -196,7 +211,7 @@ router.get('/summary', async (req, res) => {
         })),
         by_day: [...dayMap.values()],
       };
-    });
+    }));
     return ok(res, summary);
   } catch (err) {
     return fail(res, err.message, err.status || 400);

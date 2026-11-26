@@ -7,9 +7,13 @@ const authenticate = require('../middleware/auth');
 const checkSubscription = require('../middleware/checkSubscription');
 const { requireMinRole } = require('../middleware/roleCheck');
 const idempotency = require('../middleware/idempotency');
-const { ok, fail, paginate, pageParams } = require('../utils/response');
+const { ok, fail, PAGE_SIZES, likePattern } = require('../utils/response');
+const { keysetPage, sendKeyset } = require('../utils/keyset');
 const { notifyTransferEvent } = require('../utils/transferNotifications');
 const { scopeLocationId } = require('../utils/reportScope');
+
+const cache = require('../utils/cache');
+const { cachedValue } = require('../middleware/cache');
 
 router.use(authenticate, checkSubscription);
 
@@ -165,7 +169,8 @@ function buildTransferFilters(query, scopeLoc = null, viewerId = null) {
   if (from_date) { params.push(from_date); conditions.push(`t.transfer_date >= $${params.length}`); }
   if (to_date) { params.push(to_date); conditions.push(`t.transfer_date <= $${params.length}`); }
 
-  if (q) { params.push(`%${q}%`); conditions.push(`t.transfer_number ilike $${params.length}`); }
+  // Shared escaping (utils/response.js likePattern): % _ \ match literally, like every other search.
+  if (q) { params.push(likePattern(q)); conditions.push(`t.transfer_number ilike $${params.length}`); }
 
   // A manager/staff member only sees transfers where their own warehouse is
   // the source or destination — ANDed on, so it only narrows — with one
@@ -212,7 +217,12 @@ function validateItems(items) {
 router.get('/reports/summary', async (req, res) => {
   try {
     const scopeLoc = scopeLocationId(req);
-    const summary = await withTenant(req.user.tenant_schema, async (client) => {
+    // Redis cache-aside (utils/cache.js): per tenant + warehouse scope + every
+    // query parameter; invalidated by any stock/product/transfer/request write.
+    // Scoped users also see transfers awaiting THEIR approval (pending_approver_id
+    // = viewer, see buildTransferFilters), so the cache scope must include the
+    // viewer — otherwise two users at one warehouse would share an entry.
+    const summary = await cachedValue(req, res, { group: 'inventory', resource: 'transfers.summary', scope: scopeLoc ? `${scopeLoc}:${req.user.id}` : 'all', params: req.query, ttl: cache.TTL.report }, () => withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildTransferFilters(req.query, scopeLoc, req.user.id);
       const { rows: statusRows } = await client.query(
         `select t.status, count(*)::int as count from transfers t ${where} group by t.status`,
@@ -230,6 +240,23 @@ router.get('/reports/summary', async (req, res) => {
          ${where}`,
         params
       );
+      // Top warehouses by transferred quantity over the WHOLE filtered set —
+      // each transfer counts for its source and its destination, exactly like
+      // the app's chart did over the (at most 200) rows it had loaded.
+      const { rows: whRows } = await client.query(
+        `with tq as (
+           select t.id, t.source_location_id, t.destination_location_id,
+                  coalesce((select sum(ti.quantity) from transfer_items ti where ti.transfer_id = t.id), 0) as qty
+           from transfers t ${where}
+         )
+         select coalesce(l.name, 'Unknown') as location_name, sum(x.qty)::float8 as quantity
+         from (select source_location_id as loc, qty from tq union all select destination_location_id, qty from tq) x
+         left join locations l on l.id = x.loc
+         group by 1
+         order by 2 desc, 1 asc
+         limit 8`,
+        params
+      );
       const by_status = {};
       statusRows.forEach((r) => { by_status[r.status] = r.count; });
       return {
@@ -237,8 +264,9 @@ router.get('/reports/summary', async (req, res) => {
         total_quantity: parseFloat(totalsRows[0].total_quantity || 0),
         total_line_items: totalsRows[0].total_line_items,
         by_status,
+        by_warehouse: whRows, // additive field (older apps ignore it)
       };
-    });
+    }));
     return ok(res, summary);
   } catch (err) {
     return fail(res, err, err.status || 400);
@@ -308,23 +336,22 @@ router.get('/export/csv', async (req, res) => {
 
 // GET /transfers — paginated, filterable. This is the Transfer History feed.
 router.get('/', async (req, res) => {
-  const { page = 1, limit = 20 } = req.query;
-  const { page: pageN, limit: limitN, offset } = pageParams(req.query.page, req.query.limit);
   try {
     const scopeLoc = scopeLocationId(req);
-    const { rows, count } = await withTenant(req.user.tenant_schema, async (client) => {
+    // ?cursor=<pagination.next_cursor> or legacy ?page= — see utils/keyset.js.
+    const page = await withTenant(req.user.tenant_schema, async (client) => {
       const { where, params } = buildTransferFilters(req.query, scopeLoc, req.user.id);
-      const { rows: countRows } = await client.query(`select count(*)::int as count from transfers t ${where}`, params);
-      const count = countRows[0].count;
-
-      const limitParams = [...params, limitN, offset];
-      const { rows } = await client.query(
-        `${SELECT_HEADER} ${where} order by t.created_at desc limit $${limitParams.length - 1} offset $${limitParams.length}`,
-        limitParams
-      );
-      return { rows, count };
+      return keysetPage(client, {
+        baseSql: `${SELECT_HEADER} ${where}`,
+        params,
+        countSql: `select count(*)::int as count from transfers t ${where}`,
+        keys: [{ col: 'created_at', dir: 'desc', type: 'timestamptz' }, { col: 'id', dir: 'desc', type: 'uuid' }],
+        sortId: 'transfers',
+        query: req.query,
+        sizes: PAGE_SIZES.transactions,
+      });
     });
-    return paginate(res, rows, count, pageN, limitN);
+    return sendKeyset(res, page);
   } catch (err) {
     return fail(res, err, err.status || 400);
   }
@@ -771,3 +798,4 @@ router.post('/:id/cancel', requireMinRole('staff'), idempotency, async (req, res
 });
 
 module.exports = router;
+module.exports.buildTransferFilters = buildTransferFilters; // reused by background exports (src/exports)

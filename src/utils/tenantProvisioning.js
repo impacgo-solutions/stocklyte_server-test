@@ -256,6 +256,25 @@ async function mirrorRowLevelSecurity(client, schemaName) {
   }
 }
 
+// `create table … (like template.x including all)` always produces a PLAIN
+// table, even when the template table is partitioned. If template
+// stock_transactions has been partitioned (migrations/proposed/040, only after
+// approval), give the new tenant the same layout via the same audited function.
+// The table is empty here, so this is instant. No-op while the template is a
+// plain table (today's state).
+async function matchTemplatePartitioning(client, schemaName) {
+  const { rows } = await client.query(
+    `select c.relkind from pg_class c where c.oid = to_regclass('template.stock_transactions')`
+  );
+  if (!rows[0] || rows[0].relkind !== 'p') return;
+  const { rows: [iv] } = await client.query(`select public.stocklyte_tx_interval('template') as interval`);
+  await client.query('select public.stocklyte_partition_stock_transactions($1, $2)', [schemaName, iv.interval || 'year']);
+  // The conversion keeps the old table for rollback; for a brand-new tenant it is empty.
+  const { rows: [legacy] } = await client.query(`select count(*)::int as n from "${schemaName}".stock_transactions_legacy`);
+  if (legacy.n !== 0) throw new Error('unexpected rows in new tenant stock_transactions_legacy');
+  await client.query(`drop table "${schemaName}".stock_transactions_legacy`);
+}
+
 // Clones supabase/template_schema.sql's `template` schema into a brand new schema named
 // `schemaName`, inside a single transaction — any failure rolls back the whole thing so a
 // half-created tenant schema never lingers.
@@ -277,6 +296,8 @@ async function createTenantSchema(schemaName) {
     for (const stmt of foreignKeyStatements(schemaName)) {
       await client.query(stmt);
     }
+
+    await matchTemplatePartitioning(client, schemaName);
 
     // Functions are cloned from their live template definition (the single source of
     // truth an operator maintains in the `template` schema) rather than hand-duplicated,
@@ -314,6 +335,10 @@ async function createTenantSchema(schemaName) {
   } finally {
     client.release();
   }
+  // A schema name can be reused after a company is deleted: bump every cache
+  // group of this tenant so a brand-new tenant can never be served a previous
+  // tenant's cached lists (best effort — Redis is optional).
+  await require('./cache').invalidate(schemaName, ['catalog', 'locations', 'inventory', 'subscription']).catch(() => {});
 }
 
 module.exports = { slugify, generateUniqueSchemaName, createTenantSchema };
